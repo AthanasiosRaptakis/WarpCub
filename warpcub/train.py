@@ -31,7 +31,7 @@ def checkpoint_taken(path):
     return path.parent.is_dir() and any(entry.name.startswith(path.name) for entry in path.parent.iterdir())
 
 
-def free_checkpoint_path(requested):
+def get_unused_checkpoint_path(requested):
     candidate = checkpoint_family(requested)
     if not checkpoint_taken(candidate):
         return candidate
@@ -459,7 +459,7 @@ def main():
     resume_from = requested if args.resume and requested.is_file() else None
     if args.resume and not requested.is_file():
         print(f"--resume was given but there is no WarpCub checkpoint at {requested}, so this run starts from scratch.", flush=True)
-    checkpoint = free_checkpoint_path(requested)
+    checkpoint = get_unused_checkpoint_path(requested)
     if checkpoint != checkpoint_family(requested) or (resume_from and checkpoint != requested):
         print(f"Writing this run to {checkpoint}; {requested} already exists and is left untouched"
               + (", resuming from it." if resume_from else "."), flush=True)
