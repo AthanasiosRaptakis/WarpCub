@@ -58,6 +58,22 @@ def load_sensor_direction_from_xml(model, sensor_name):
     return dict(item.split("=", 1) for item in text.split(";"))["direction"]
 
 
+def add_velocity_sensors(spec):
+    for body in (ROOT_LINK, POSTURE_LINK, *FOOT_LINKS):
+        spec.add_sensor(name=f"{body}_linear_velocity", type=mujoco.mjtSensor.mjSENS_FRAMELINVEL,
+                        objtype=mujoco.mjtObj.mjOBJ_XBODY, objname=body)
+    for body in (ROOT_LINK, POSTURE_LINK):
+        spec.add_sensor(name=f"{body}_angular_velocity", type=mujoco.mjtSensor.mjSENS_FRAMEANGVEL,
+                        objtype=mujoco.mjtObj.mjOBJ_XBODY, objname=body)
+    spec.add_sensor(name="com_velocity", type=mujoco.mjtSensor.mjSENS_SUBTREELINVEL,
+                    objtype=mujoco.mjtObj.mjOBJ_BODY, objname=ROOT_LINK)
+
+
+def get_sensor_indices(model, sensor_name):
+    sensor = model.sensor(sensor_name)
+    return model.sensor_adr[sensor.id] + np.arange(model.sensor_dim[sensor.id])
+
+
 def get_robot_joint_names(model):
     return [model.joint(j).name for j in range(model.njnt) if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE]
 
@@ -89,6 +105,12 @@ class Robot:
     force_sensor_indices: torch.Tensor
     torque_sensor_indices: torch.Tensor
     force_torque_sensor_signs: torch.Tensor
+    root_linear_velocity_indices: torch.Tensor
+    root_angular_velocity_indices: torch.Tensor
+    posture_linear_velocity_indices: torch.Tensor
+    posture_angular_velocity_indices: torch.Tensor
+    foot_pad_linear_velocity_indices: torch.Tensor
+    com_velocity_indices: torch.Tensor
     leg_joint_chains: list
     mirror_symmetry: dict = field(default_factory=dict)
 
@@ -122,7 +144,9 @@ def calculate_symmetrical_data(model, data, joint_names, sensors):
 
 
 def initialize(config):
-    model = mujoco.MjModel.from_xml_path(str(MODELS / "icub_training.xml"))
+    spec = mujoco.MjSpec.from_file(str(MODELS / "icub_training.xml"))
+    add_velocity_sensors(spec)
+    model = spec.compile()
     model.opt.timestep = float(config.physics_timestep)
     names = get_robot_joint_names(model)
     joint_ids = [model.joint(n).id for n in names]
@@ -148,8 +172,6 @@ def initialize(config):
             joint_lower, joint_upper = model.jnt_range[j]
             joints.append((name, data.xaxis[j].copy(), float(joint_lower), float(joint_upper)))
         leg_joint_chains.append(joints)
-    force_sensor_adr = model.sensor_adr[[model.sensor(f"{name}_force").id for name in FORCE_TORQUE_SENSORS]]
-    torque_sensor_adr = model.sensor_adr[[model.sensor(f"{name}_torque").id for name in FORCE_TORQUE_SENSORS]]
     # Sensors that measure the child-to-parent force; their readings are sign-flipped
     force_torque_sensor_signs = [
         -1.0 if load_sensor_direction_from_xml(model, name) == "child_to_parent" else 1.0 for name in FORCE_TORQUE_SENSORS]
@@ -174,9 +196,18 @@ def initialize(config):
         head_body_id=model.body(HEAD_LINK).id,
         foot_pad_body_ids=torch.tensor(feet, **index),
         foot_pad_names=FOOT_LINKS,
-        force_sensor_indices=torch.tensor(force_sensor_adr[:, None] + np.arange(3), **index),
-        torque_sensor_indices=torch.tensor(torque_sensor_adr[:, None] + np.arange(3), **index),
+        force_sensor_indices=torch.tensor(
+            np.array([get_sensor_indices(model, f"{name}_force") for name in FORCE_TORQUE_SENSORS]), **index),
+        torque_sensor_indices=torch.tensor(
+            np.array([get_sensor_indices(model, f"{name}_torque") for name in FORCE_TORQUE_SENSORS]), **index),
         force_torque_sensor_signs=torch.tensor(force_torque_sensor_signs, **f32),
+        root_linear_velocity_indices=torch.tensor(get_sensor_indices(model, f"{ROOT_LINK}_linear_velocity"), **index),
+        root_angular_velocity_indices=torch.tensor(get_sensor_indices(model, f"{ROOT_LINK}_angular_velocity"), **index),
+        posture_linear_velocity_indices=torch.tensor(get_sensor_indices(model, f"{POSTURE_LINK}_linear_velocity"), **index),
+        posture_angular_velocity_indices=torch.tensor(get_sensor_indices(model, f"{POSTURE_LINK}_angular_velocity"), **index),
+        foot_pad_linear_velocity_indices=torch.tensor(
+            np.array([get_sensor_indices(model, f"{name}_linear_velocity") for name in FOOT_LINKS]), **index),
+        com_velocity_indices=torch.tensor(get_sensor_indices(model, "com_velocity"), **index),
         leg_joint_chains=leg_joint_chains)
     if config.mirror_symmetry:
         robot.mirror_symmetry = calculate_symmetrical_data(model, data, names, FORCE_TORQUE_SENSORS)
