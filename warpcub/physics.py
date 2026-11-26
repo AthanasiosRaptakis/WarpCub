@@ -17,6 +17,8 @@ from warpcub import robot as robot_module
 #   cfrc_ext        [robots, 42, 6]   external force on each body (torque, force)
 #   xfrc_applied    [robots, 42, 6]   force pushing on each body from outside (torque, force)
 #   qacc_warmstart  [robots, 38]      the contact solver's starting guess
+#   site_xpos       [robots, 6, 3]    every site's position (the force-torque sensor mounts)
+#   site_xmat       [robots, 6, 3, 3] every site's orientation
 class Physics:
     def __init__(self, robot, config, num_envs, device):
         self.robot = robot
@@ -44,6 +46,8 @@ class Physics:
         self.cfrc_ext = wp.to_torch(self.dw.cfrc_ext)
         self.xfrc_applied = wp.to_torch(self.dw.xfrc_applied)
         self.qacc_warmstart = wp.to_torch(self.dw.qacc_warmstart)
+        self.site_xpos = wp.to_torch(self.dw.site_xpos)
+        self.site_xmat = wp.to_torch(self.dw.site_xmat)
         # Torch and Warp share one GPU stream, so their GPU work runs in the order the code gives it
         self.torch_stream = torch.cuda.Stream(self.device)
         self.torch_stream.wait_stream(torch.cuda.current_stream(self.device))  # e.g. the robot's tensors, made before

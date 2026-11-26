@@ -38,7 +38,6 @@ TORQUE_GROUPS = {
     "r_wrist_pitch": "wrist", "l_wrist_yaw": "wrist", "r_wrist_yaw": "wrist",
     "neck_pitch": "neck", "neck_roll": "neck", "neck_yaw": "neck",
 }
-ARM_GROUPS = {"shoulder", "elbow", "wrist"}
 
 
 def compute_forward_kinematics(model, data, qpos):
@@ -88,7 +87,6 @@ class Robot:
     joint_torque_limits: torch.Tensor
     joint_ranges: torch.Tensor
     joint_speed_limits: torch.Tensor
-    is_arm_joint: torch.Tensor
     reference_positions: torch.Tensor
     reference_pose_root_height: float
     gravity: float
@@ -101,6 +99,7 @@ class Robot:
     head_body_id: int
     foot_pad_body_ids: torch.Tensor
     foot_pad_names: list
+    foot_pad_sensor_site_ids: torch.Tensor
     # Where each force-torque sensor's 3 force numbers and 3 torque numbers sit in MuJoCo's sensordata array
     force_sensor_indices: torch.Tensor
     torque_sensor_indices: torch.Tensor
@@ -186,7 +185,6 @@ def initialize(config):
         joint_torque_limits=torch.tensor(torque_limits, **f32),
         joint_ranges=torch.tensor(joint_ranges, **f32),
         joint_speed_limits=torch.tensor(estimated_speed_limits, **f32),
-        is_arm_joint=torch.tensor([TORQUE_GROUPS[n] in ARM_GROUPS for n in names], device=device),
         reference_positions=torch.tensor(reference_pose[model.jnt_qposadr[joint_ids]], **f32),
         reference_pose_root_height=reference_pose_root_height,
         gravity=gravity, body_weight=mujoco.mj_getTotalmass(model) * gravity,
@@ -196,6 +194,7 @@ def initialize(config):
         head_body_id=model.body(HEAD_LINK).id,
         foot_pad_body_ids=torch.tensor(feet, **index),
         foot_pad_names=FOOT_LINKS,
+        foot_pad_sensor_site_ids=torch.tensor([model.site(f"{name}_ft_sensor").id for name in FOOT_LINKS], **index),
         force_sensor_indices=torch.tensor(
             np.array([get_sensor_indices(model, f"{name}_force") for name in FORCE_TORQUE_SENSORS]), **index),
         torque_sensor_indices=torch.tensor(
