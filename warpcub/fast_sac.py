@@ -19,6 +19,7 @@ Where this differs from the paper:
     updates (Fujimoto et al., 2018, https://arxiv.org/abs/1802.09477); the paper trains them every step
 """
 import math
+import os
 
 import torch
 from torch import nn
@@ -133,6 +134,12 @@ class NoiseStreams:
         rows = self.sequences[ids, self.cursor[ids]]
         self.cursor[ids] += 1
         return rows
+
+
+def save_atomically(data, path):
+    temporary = f"{path}.tmp"
+    torch.save(data, temporary)
+    os.replace(temporary, path)
 
 
 class FastSac:
@@ -363,7 +370,7 @@ class FastSac:
                 "activation": self.activation, "value_min": self.value_min, "value_max": self.value_max}
 
     def save(self, path, extra):
-        torch.save({
+        save_atomically({
             "algorithm": "fast_sac", "architecture": self.architecture(),
             "state_size": self.state_size, "action_size": self.action_size,
             "actor": self.actor.state_dict(), "critic1": self.critic1.state_dict(), "critic2": self.critic2.state_dict(),
@@ -371,7 +378,7 @@ class FastSac:
             "log_alpha": self.log_alpha.detach(), "normalizer": self.normalizer.state_dict(),
             "update_count": self.update_count, "trained_seconds": self.trained_seconds, "extra": extra,
         }, path)
-        torch.save({
+        save_atomically({
             "actor": self.actor_optimizer.state_dict(), "critic": self.critic_optimizer.state_dict(),
             "alpha": self.alpha_optimizer.state_dict(),
         }, f"{path}.optim")
