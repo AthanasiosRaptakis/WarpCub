@@ -6,11 +6,9 @@ from pathlib import Path
 
 @dataclass
 class Config:
-    spawn_height: float = 0.632589
     num_envs: int = 4096
     seed: int = 1
     device: str = "cuda"
-    visuals: bool = False
     physics_timestep: float = 0.005
     max_episode_seconds: float = 10.0
     torque_limit_knee_ankle: float = 100.0
@@ -49,11 +47,7 @@ class Config:
     mirror_symmetry: bool = True
     checkpoint_snapshot_interval: int = 300
     evaluation_robots: int = 32
-    knee_bend: float = 0.4
-    reference_hip_roll: float = 0.0349
-    reference_shoulder_roll: float = 0.3491
-    reference_elbow: float = 0.3491
-    target_height: float = 0.830059
+    target_height: float = 0.817461
     fall_height_threshold: float = 0.6
     fall_tilt_threshold_rad: float = 0.6
     reset_joint_position_noise: float = 0.05
@@ -140,7 +134,9 @@ def load_config(path=None):
     """Load config from file."""
     if path is None:
         return Config()
-    return Config(**json.loads(Path(path).read_text()))
+    stored = json.loads(Path(path).read_text())
+    stored.pop("spawn_height", None)
+    return Config(**stored)
 
 
 def save_config(config, path):
