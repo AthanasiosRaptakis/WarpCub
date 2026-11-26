@@ -46,6 +46,7 @@ class Config:
     sac_policy_frequency: int = 4
     mirror_symmetry: bool = True
     checkpoint_snapshot_interval: int = 300
+    checkpoint_save_seconds: float = 60.0
     evaluation_robots: int = 32
     target_height: float = 0.817461
     fall_height_threshold: float = 0.6
