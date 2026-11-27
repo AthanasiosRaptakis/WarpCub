@@ -1,3 +1,4 @@
+"""MuJoCo Warp simulation of many robots on one GPU, with torch views of its arrays."""
 import mujoco
 import torch
 import warp as wp
@@ -17,12 +18,26 @@ from warpcub.robot import Robot
 #   subtree_com     [robots, 42, 3]   centre of mass of each body plus everything below it
 #   sensordata      [robots, 63]      all sensor readings: force-torque (36) + velocity (27)
 #   cfrc_ext        [robots, 42, 6]   external force on each body (torque, force)
-#   xfrc_applied    [robots, 42, 6]   force pushing on each body from outside (torque, force)
+#   xfrc_applied    [robots, 42, 6]   force pushing on each body from outside (force, torque)
 #   qacc_warmstart  [robots, 38]      the contact solver's starting guess
 #   site_xpos       [robots, 6, 3]    every site's position (the force-torque sensor mounts)
 #   site_xmat       [robots, 6, 3, 3] every site's orientation
 class Physics:
+    """Simulates num_envs copies of the robot with MuJoCo Warp, replaying each step as recorded CUDA graphs.
+
+    The array attributes listed above the class are torch views of MuJoCo Warp's GPU memory.
+    """
     def __init__(self, robot: Robot, config: Config, num_envs: int, device: torch.device | str) -> None:
+        """Copy the robot onto the GPU for every simulated robot and record the physics step.
+
+        Every robot starts in the reference pose at its standing height.
+
+        Args:
+            robot: The robot model and its constants.
+            config: The settings; uses nconmax_per_env and njmax_per_env.
+            num_envs: How many robots to simulate.
+            device: The GPU to run on.
+        """
         self.robot = robot
         self.model = robot.model
         self.device = torch.device(device)
@@ -59,6 +74,10 @@ class Physics:
         self.capture()
 
     def capture(self) -> None:
+        """Record the physics step once as two CUDA graphs, one per half (see step1 and step2).
+
+        One real step runs first, so Warp compiles its kernels and allocates memory before recording.
+        """
         with wp.ScopedDevice(self.wp_device), wp.ScopedStream(self.stream):
             mjw.step1(self.mw, self.dw)
             mjw.step2(self.mw, self.dw)
@@ -70,24 +89,46 @@ class Physics:
         self.graph2 = second.graph
 
     def step1(self) -> None:
+        """Replay the first half of a step: kinematics, contacts and the position and velocity sensors."""
         with wp.ScopedStream(self.stream):
             wp.capture_launch(self.graph1)
 
     def step2(self) -> None:
+        """Replay the second half: apply ctrl, solve contact forces (filling the force-torque sensors), advance time."""
         with wp.ScopedStream(self.stream):
             wp.capture_launch(self.graph2)
 
     def get_joint_positions(self) -> torch.Tensor:
+        """Joint angles of every robot.
+
+        Returns:
+            The angles (rad), [robots, joints].
+        """
         return self.qpos[:, self.robot.q_indices]
 
     def get_joint_velocities(self) -> torch.Tensor:
+        """Joint speeds of every robot.
+
+        Returns:
+            The speeds (rad/s), [robots, joints].
+        """
         return self.qvel[:, self.robot.q_dot_indices]
 
     def get_wrenches(self) -> torch.Tensor:
+        """Force-torque sensor readings, with the sign-flipped sensors corrected.
+
+        Returns:
+            Each sensor's force and torque in its own frame, [robots, sensors, 6] as (fx, fy, fz, tx, ty, tz).
+        """
         signs = self.robot.force_torque_sensor_signs.unsqueeze(1)
         force = self.sensordata[:, self.robot.force_sensor_indices] * signs
         torque = self.sensordata[:, self.robot.torque_sensor_indices] * signs
         return torch.cat((force, torque), dim=-1)
 
     def get_foot_contact_forces(self) -> torch.Tensor:
+        """Vertical contact force on each foot pad.
+
+        Returns:
+            The forces' sizes (N), [robots, foot pads].
+        """
         return self.cfrc_ext[:, self.robot.foot_pad_body_ids, 5].abs()

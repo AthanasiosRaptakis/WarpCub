@@ -1,4 +1,4 @@
-"""Config files for Robot and Training/Testing"""
+"""Config files for Robot and Training/Testing."""
 import json
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -6,6 +6,11 @@ from pathlib import Path
 
 @dataclass
 class Config:
+    """Every setting of a run, with its default.
+
+    The defaults are the settings of the overnight run in the report. A settings file (JSON) only needs the settings
+    that differ; load_config fills in the rest.
+    """
     num_envs: int = 4096
     seed: int = 1
     device: str = "cuda"
@@ -122,7 +127,13 @@ class Config:
     njmax_per_env: int = 256
 
     def __post_init__(self) -> None:
-        """Check that values have the correct type."""
+        """Check that values have the correct type.
+
+        Integers given for float settings are converted to float.
+
+        Raises:
+            TypeError: If a setting has another type than its declaration.
+        """
         for field in fields(self):
             value = getattr(self, field.name)
             if field.type is float and type(value) is int:
@@ -133,7 +144,15 @@ class Config:
 
 
 def load_config(path: str | Path | None = None) -> Config:
-    """Load config from file."""
+    """Load config from file.
+
+    Args:
+        path: A JSON settings file, or None for the defaults. Settings it leaves out keep their default; the retired
+            spawn_height of older files is ignored.
+
+    Returns:
+        The settings.
+    """
     if path is None:
         return Config()
     stored = json.loads(Path(path).read_text())
@@ -142,5 +161,10 @@ def load_config(path: str | Path | None = None) -> Config:
 
 
 def save_config(config: Config, path: str | Path) -> None:
-    """Save the config to json file."""
+    """Save the config to json file.
+
+    Args:
+        config: The settings to save.
+        path: Where to write them.
+    """
     Path(path).write_text(json.dumps(asdict(config), indent=2) + "\n")

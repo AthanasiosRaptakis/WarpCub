@@ -1,3 +1,4 @@
+"""Play a checkpoint as one robot in the MuJoCo viewer, with keys, driving patterns, pushes, plots, trails and video."""
 import argparse
 import math
 import queue
@@ -94,8 +95,8 @@ SPIRAL_START_RADIUS = 0.3  # m; starts slow (0.09 m/s at 0.3 rad/s), reaches 0.3
 SPIRAL_GROWTH = 0.8  # m of radius added per turn; endless: radius ~ sqrt(time), about 7 m after 10 min
 SPIRAL_RATE = 0.3  # rad/s, the trained maximum turn rate
 DEMO_PUSH_INTERVAL = 3.0  # s between the push demo's random pushes
-# Pushes (F8, and every DEMO_PUSH_INTERVAL while key 9's random pushes are on): a random body gets either a horizontal force or a twist about a random axis,
-# held for PUSH_SECONDS, at a random strength in the range below.
+# Pushes (F8, and every DEMO_PUSH_INTERVAL while key 9's random pushes are on): a random body gets either a horizontal
+# force or a twist about a random axis, held for PUSH_SECONDS, at a random strength in the range below.
 PUSH_FORCE_RANGE = (100.0, 500.0)  # N
 TWIST_TORQUE_RANGE = (50.0, 150.0)  # Nm; walking at 0.3 m/s the robot falls from about 3 in 20 (100-300 Nm: 16 in 20)
 PUSH_SECONDS = 0.1
@@ -113,6 +114,13 @@ REFERENCE_RGB = (0.21, 0.35, 0.24)  # muted green once lit
 
 
 class KeyHelp(NamedTuple):
+    """One key of the viewer.
+
+    Attributes:
+        key: The key's name.
+        on_screen: Its text in the viewer's key list.
+        in_help: Its text in --help.
+    """
     key: str
     on_screen: str
     in_help: str
@@ -130,16 +138,30 @@ KEY_HELP = [
     KeyHelp("F6", "plots: torques (blue left, red right, torso yellow roll, green pitch, purple yaw) / sensors / off",
             "cycle the plots: joint torques and reference errors, force-torque sensors, off"),
     KeyHelp("F7", "trails", "show or hide the pelvis and reference trails"),
-    KeyHelp("F8", "push/twist", "push or twist a random body once (100-500 N or 50-150 Nm for 0.1 s, shown as an arrow)"),
+    KeyHelp("F8", "push/twist",
+            "push or twist a random body once (100-500 N or 50-150 Nm for 0.1 s, shown as an arrow)"),
 ]
-KEYS_ON_SCREEN = "\n".join("   ".join(f"{k.key} {k.on_screen}" for k in KEY_HELP if k.key.startswith("F") == function_keys)
-                           for function_keys in (False, True))
+KEYS_ON_SCREEN = "\n".join(
+    "   ".join(f"{k.key} {k.on_screen}" for k in KEY_HELP if k.key.startswith("F") == function_keys)
+    for function_keys in (False, True))
 
 
 def pattern_command(name: str, seconds: float) -> tuple[float, float]:
-    """Forward speed and turn rate of a driving pattern, `seconds` after it started."""
+    """Forward speed and turn rate of a driving pattern, `seconds` after it started.
+
+    Args:
+        name: "spiral", "sinusoid" or "figure of 8".
+        seconds: Time since the pattern started (s).
+
+    Returns:
+        The forward speed (m/s) and turn rate (rad/s).
+
+    Raises:
+        ValueError: For an unknown pattern.
+    """
     if name == "sinusoid":
-        return PATTERN_SPEED, 2.0 * math.pi / SINE_PERIOD * SINE_HEADING * math.cos(2.0 * math.pi * seconds / SINE_PERIOD)
+        turn = 2.0 * math.pi / SINE_PERIOD * SINE_HEADING * math.cos(2.0 * math.pi * seconds / SINE_PERIOD)
+        return PATTERN_SPEED, turn
     if name == "spiral":
         # Outward spiral whose radius grows SPIRAL_GROWTH per turn: dR/dt = growth * speed / (2 pi R). Inside
         # speed / rate it turns at the maximum rate and the speed grows with the radius; outside it keeps full speed.
@@ -159,6 +181,14 @@ def pattern_command(name: str, seconds: float) -> tuple[float, float]:
 
 @dataclass
 class Push:
+    """A push or twist on one body.
+
+    Attributes:
+        body: MuJoCo id of the pushed body.
+        wrench: The applied force and torque, (fx, fy, fz, tx, ty, tz), as MuJoCo's xfrc_applied lays them out.
+        kind: "force" or "twist".
+        size: Its strength (N for a force, Nm for a twist).
+    """
     body: int
     wrench: np.ndarray
     kind: str
@@ -166,7 +196,15 @@ class Push:
 
 
 def random_push(model: mujoco.MjModel, rng: np.random.Generator) -> Push:
-    """A random body, and a wrench for it: a horizontal force (N) or a twist about a random axis (Nm)."""
+    """A random body, and a wrench for it: a horizontal force (N) or a twist about a random axis (Nm).
+
+    Args:
+        model: The viewer's MuJoCo model.
+        rng: The random number generator.
+
+    Returns:
+        The push.
+    """
     body = int(rng.integers(1, model.nbody))
     wrench = np.zeros(6)
     if rng.random() < 0.5:
@@ -184,6 +222,20 @@ def random_push(model: mujoco.MjModel, rng: np.random.Generator) -> Push:
 
 def add_marker(scene: mujoco.MjvScene, kind: mujoco.mjtGeom, width: float, start: npt.ArrayLike, end: npt.ArrayLike,
                rgba: npt.ArrayLike, label: str = "") -> mujoco.MjvGeom | None:
+    """Add a marker between two points to a scene.
+
+    Args:
+        scene: The scene to draw into.
+        kind: The geom type, e.g. a capsule, arrow or line.
+        width: Its width (m, or pixels for lines).
+        start: Where it starts.
+        end: Where it ends.
+        rgba: Its colour.
+        label: Text shown next to it.
+
+    Returns:
+        The geom, or None if the scene is full.
+    """
     if scene.ngeom >= scene.maxgeom:
         return None
     geom = scene.geoms[scene.ngeom]
@@ -195,6 +247,13 @@ def add_marker(scene: mujoco.MjvScene, kind: mujoco.mjtGeom, width: float, start
 
 
 def add_label(scene: mujoco.MjvScene, position: npt.ArrayLike, text: str) -> None:
+    """Add a text label at a point, drawn on an invisible sphere.
+
+    Args:
+        scene: The scene to draw into.
+        position: Where the label goes.
+        text: The label.
+    """
     if scene.ngeom >= scene.maxgeom:
         return
     geom = scene.geoms[scene.ngeom]
@@ -205,8 +264,17 @@ def add_label(scene: mujoco.MjvScene, position: npt.ArrayLike, text: str) -> Non
 
 
 def draw_push_arrow(scene: mujoco.MjvScene, data: mujoco.MjData, model: mujoco.MjModel, push: Push | None) -> None:
-    """Red marker on the pushed body: a straight arrow along a force (N), or a curved arrow turning around a twist's
-    axis in the twist's direction (Nm, right-hand rule); size in proportion to the strength."""
+    """Red marker on the pushed body.
+
+    A straight arrow along a force (N), or a curved arrow turning around a twist's axis in the twist's direction (Nm,
+    right-hand rule); size in proportion to the strength.
+
+    Args:
+        scene: The scene to draw into.
+        data: The viewer's MuJoCo data.
+        model: The viewer's MuJoCo model.
+        push: The push to show, or None.
+    """
     if push is None:
         return
     centre = data.xipos[push.body].copy()
@@ -216,12 +284,20 @@ def draw_push_arrow(scene: mujoco.MjvScene, data: mujoco.MjData, model: mujoco.M
                    PUSH_RGBA, f"{name} {push.size:.0f} N")
         return
     low, high = TWIST_TORQUE_RANGE
-    radius = TWIST_ARC_RADIUS[0] + (TWIST_ARC_RADIUS[1] - TWIST_ARC_RADIUS[0]) * (push.size - low) / max(high - low, 1e-9)
+    strength = (push.size - low) / max(high - low, 1e-9)
+    radius = TWIST_ARC_RADIUS[0] + (TWIST_ARC_RADIUS[1] - TWIST_ARC_RADIUS[0]) * strength
     draw_curved_arrow(scene, centre, push.wrench[3:], radius, PUSH_RGBA, f"{name} {push.size:.0f} Nm")
 
 
 class Trail:
+    """A path drawn behind the robot, sampled every TRAIL_SAMPLE_SECONDS and kept for TRAIL_SECONDS."""
     def __init__(self, dt: float, rgb: tuple[float, float, float]) -> None:
+        """Start an empty trail.
+
+        Args:
+            dt: Physics timestep (s).
+            rgb: Its colour.
+        """
         self.every = max(1, int(round(TRAIL_SAMPLE_SECONDS / dt)))
         self.points: deque[Array | None] = deque(maxlen=int(round(TRAIL_SECONDS / TRAIL_SAMPLE_SECONDS)) + 1)
         self.rgb = rgb
@@ -229,16 +305,23 @@ class Trail:
         self.changed = False
 
     def add(self, position: npt.ArrayLike) -> None:
+        """Add the position of this physics step, keeping one point every TRAIL_SAMPLE_SECONDS.
+
+        Args:
+            position: The point to add.
+        """
         if self.steps % self.every == 0:
             self.points.append(np.array(position, dtype=np.float64))
             self.changed = True
         self.steps += 1
 
     def break_line(self) -> None:
+        """End the current line, so the next point starts a new one."""
         if self.points and self.points[-1] is not None:
             self.points.append(None)
 
     def clear(self) -> None:
+        """Remove every point."""
         self.points.clear()
         self.steps = 0
         self.changed = True
@@ -248,16 +331,35 @@ class ReferencePath:
     """Pelvis path of a robot that follows the command perfectly, from the pose where the command started."""
 
     def __init__(self, env: Env) -> None:
+        """Start at the origin.
+
+        Args:
+            env: The environment, whose command the path follows.
+        """
         self.env = env
         self.position = np.zeros(2)
         self.yaw = 0.0
 
     def anchor(self, position: Array, yaw: float) -> Array:
+        """Start the path at the robot's current pose.
+
+        Args:
+            position: The pelvis position.
+            yaw: The pelvis heading (rad).
+
+        Returns:
+            The path's first point.
+        """
         self.position = np.array(position[:2], dtype=np.float64)
         self.yaw = yaw
         return self.point()
 
     def advance(self) -> Array:
+        """Move one physics step along the commanded path.
+
+        Returns:
+            The new point.
+        """
         env = self.env
         if bool(env.heading_active[0]) and bool(env.heading_set[0]):
             self.yaw = float(env.heading_reference[0])
@@ -267,10 +369,21 @@ class ReferencePath:
         return self.point()
 
     def point(self) -> Array:
+        """The current point, at the reference-pose root height.
+
+        Returns:
+            The point (x, y, z).
+        """
         return np.array([self.position[0], self.position[1], self.env.robot.reference_pose_root_height])
 
 
 def draw_trails(scene: mujoco.MjvScene, trails: list[tuple[Trail, bool]]) -> None:
+    """Draw the visible trails into the scene as lines, replacing what it held.
+
+    Args:
+        scene: The scene to draw into.
+        trails: Each trail and whether it is shown.
+    """
     scene.ngeom = 0
     for trail, visible in trails:
         points = list(trail.points) if visible else []
@@ -285,14 +398,31 @@ def draw_trails(scene: mujoco.MjvScene, trails: list[tuple[Trail, bool]]) -> Non
 
 
 def axis_limit(peak: float) -> float:
-    """Smallest axis limit of 1, 2, 3 or 4 x 10^n that covers the peak (at least 1): MuJoCo widens any other limit
-    to the next of these when it draws a figure, so asking for it directly keeps the axis as tight as MuJoCo allows."""
+    """Smallest axis limit of 1, 2, 3 or 4 x 10^n that covers the peak (at least 1).
+
+    MuJoCo widens any other limit to the next of these when it draws a figure, so asking for it directly keeps the axis
+    as tight as MuJoCo allows.
+
+    Args:
+        peak: The largest value to show.
+
+    Returns:
+        The axis limit.
+    """
     scale = 10.0 ** math.floor(math.log10(max(peak, 1.0)))
     return next(m * scale for m in (1, 2, 3, 4, 10) if m * scale >= peak)
 
 
 def line_style(name: str, line: int) -> tuple[str, tuple[float, float, float]]:
-    """Legend name and colour of a plotted series."""
+    """Legend name and colour of a plotted series.
+
+    Args:
+        name: The series' name.
+        line: Its position in its panel.
+
+    Returns:
+        The legend name (often empty) and the colour.
+    """
     for prefix, (label, rgb) in SENSOR_LINES.items():
         if name.startswith(prefix + "_ft_sensor"):
             return label, rgb
@@ -305,11 +435,22 @@ def line_style(name: str, line: int) -> tuple[str, tuple[float, float, float]]:
 
 
 class LivePlots:
-    """Rolling plots of the last PLOT_SECONDS. Each panel is (label, series, axis): axis is a fixed +- limit in the
-    panel's unit, "auto" for a +- range that fits the data, or "positive" for 0 up to the data's peak."""
+    """Rolling plots of the last PLOT_SECONDS.
+
+    Each panel is (label, series, axis): axis is a fixed +- limit in the panel's unit, "auto" for a +- range that fits
+    the data, or "positive" for 0 up to the data's peak.
+    """
 
     def __init__(self, panels: list[tuple[str, list[str], float | str]], series: list[str], dt: float,
                  yformat: str = "%+.0f") -> None:
+        """Set up one MuJoCo figure per panel.
+
+        Args:
+            panels: The panels, as (label, series names, axis).
+            series: Names of the values add receives, in order.
+            dt: Physics timestep (s).
+            yformat: Format of the axis numbers.
+        """
         self.dt = dt
         self.every = max(1, math.ceil(PLOT_SECONDS / dt / (mujoco.mjMAXLINEPNT - 1)))
         length = int(round(PLOT_SECONDS / (dt * self.every))) + 1
@@ -337,12 +478,26 @@ class LivePlots:
             self.groups.append((figure, [series.index(n) for n in names], row, axis))
 
     def add(self, time: float, values: npt.ArrayLike) -> None:
+        """Add the values of one physics step, keeping one sample every few steps within MuJoCo's point limit.
+
+        Args:
+            time: Simulation time (s).
+            values: One value per series.
+        """
         if self.steps % self.every == 0:
             self.times.append(time)
             self.values.append(np.asarray(values, dtype=np.float64))
         self.steps += 1
 
     def figures(self, viewport: mujoco.MjrRect) -> list[tuple[mujoco.MjrRect, mujoco.MjvFigure]]:
+        """Lay the figures out at the right of the viewport; reused until a new sample arrives or the viewport changes.
+
+        Args:
+            viewport: The viewer's viewport.
+
+        Returns:
+            Each figure with the rectangle it is drawn in.
+        """
         size = (viewport.left, viewport.bottom, viewport.width, viewport.height)
         if self.placed and size == self.viewport and self.steps == self.placed_steps:
             return self.placed
@@ -376,8 +531,19 @@ class LivePlots:
 
 
 def torque_plots(joint_names: list[str], torque_limits: torch.Tensor, dt: float) -> LivePlots:
-    """Joint torques on one fixed scale (the largest torque limit among the plotted joints, so plot heights compare
-    directly in Nm and nothing is cut off) and the reference errors on their own scales."""
+    """Plots of the joint torques and the reference errors.
+
+    Joint torques on one fixed scale (the largest torque limit among the plotted joints, so plot heights compare
+    directly in Nm and nothing is cut off) and the reference errors on their own scales.
+
+    Args:
+        joint_names: The robot's joint names.
+        torque_limits: Their torque limits (Nm).
+        dt: Physics timestep (s).
+
+    Returns:
+        The plots.
+    """
     plotted = {n for _, names in PLOTS for n in names if n not in EXTRA_SERIES}
     limit = axis_limit(max(float(torque_limits[joint_names.index(n)]) for n in plotted))
     panels = [(label, names, "auto" if names[0] in EXTRA_SERIES else limit) for label, names in PLOTS]
@@ -385,12 +551,26 @@ def torque_plots(joint_names: list[str], torque_limits: torch.Tensor, dt: float)
 
 
 def sensor_values(wrench: Array) -> Array:
-    """Size of each sensor's force and torque, in SENSOR_SERIES order."""
+    """Size of each sensor's force and torque, in SENSOR_SERIES order.
+
+    Args:
+        wrench: The force-torque readings, [sensors, 6].
+
+    Returns:
+        The sizes, two per sensor.
+    """
     return np.stack((np.linalg.norm(wrench[:, :3], axis=1), np.linalg.norm(wrench[:, 3:], axis=1)), 1).reshape(-1)
 
 
 def sensor_parts(model: mujoco.MjModel) -> list[SensorPart]:
-    """For each force-torque sensor: its site and the visual meshes of the body it sits on."""
+    """For each force-torque sensor: its site and the visual meshes of the body it sits on.
+
+    Args:
+        model: The viewer's MuJoCo model.
+
+    Returns:
+        Each sensor's name, site id, mesh geom ids and the meshes' original colours.
+    """
     parts = []
     for name in FORCE_TORQUE_SENSORS:
         site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, name)
@@ -404,7 +584,16 @@ def sensor_parts(model: mujoco.MjModel) -> list[SensorPart]:
 
 def draw_curved_arrow(scene: mujoco.MjvScene, centre: Array, axis: Array, radius: float, rgba: npt.ArrayLike,
                       label: str = "") -> None:
-    """Arc of 3/4 turn around `axis` with an arrowhead, turning in the right-hand direction of `axis`."""
+    """Arc of 3/4 turn around `axis` with an arrowhead, turning in the right-hand direction of `axis`.
+
+    Args:
+        scene: The scene to draw into.
+        centre: The arc's centre.
+        axis: The axis it turns around.
+        radius: The arc's radius (m).
+        rgba: Its colour.
+        label: Text shown at the arrowhead.
+    """
     axis = axis / np.linalg.norm(axis)
     helper = np.array([1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
     u = np.cross(axis, helper)
@@ -416,13 +605,26 @@ def draw_curved_arrow(scene: mujoco.MjvScene, centre: Array, axis: Array, radius
     for start, end in zip(points[:-1], points[1:]):
         add_marker(scene, mujoco.mjtGeom.mjGEOM_CAPSULE, width, start, end, rgba)
     tangent = -u * math.sin(angles[-1]) + v * math.cos(angles[-1])
-    add_marker(scene, mujoco.mjtGeom.mjGEOM_ARROW, 2.5 * width, points[-1], points[-1] + 0.35 * radius * tangent, rgba, label)
+    add_marker(scene, mujoco.mjtGeom.mjGEOM_ARROW, 2.5 * width, points[-1], points[-1] + 0.35 * radius * tangent, rgba,
+               label)
 
 
-def show_sensors(scene: mujoco.MjvScene, model: mujoco.MjModel, data: mujoco.MjData, parts: list[SensorPart], wrench: Array,
-                 force_range: float, torque_ranges: Array) -> None:
-    """Tint each sensor's mesh red with its force and draw a blue curved arrow for its torque, scaled like the actor's
-    inputs. Above the actor's range (its input is clipped at 1) a label gives the actual value."""
+def show_sensors(scene: mujoco.MjvScene, model: mujoco.MjModel, data: mujoco.MjData, parts: list[SensorPart],
+                 wrench: Array, force_range: float, torque_ranges: Array) -> None:
+    """Show each force-torque sensor's reading on the robot.
+
+    Tint each sensor's mesh red with its force and draw a blue curved arrow for its torque, scaled like the actor's
+    inputs. Above the actor's range (its input is clipped at 1) a label gives the actual value.
+
+    Args:
+        scene: The scene to draw into.
+        model: The viewer's MuJoCo model, whose mesh colours are changed.
+        data: The viewer's MuJoCo data.
+        parts: The sensors' sites and meshes, from sensor_parts.
+        wrench: The force-torque readings, [sensors, 6].
+        force_range: The actor's force range (N).
+        torque_ranges: The actor's torque range per sensor (Nm).
+    """
     for i, (name, site, meshes, base) in enumerate(parts):
         force, torque = wrench[i, :3], wrench[i, 3:]
         force_level = float(np.abs(force).max()) / force_range
@@ -442,7 +644,8 @@ def show_sensors(scene: mujoco.MjvScene, model: mujoco.MjModel, data: mujoco.MjD
             part = "foot" if "foot" in name else "leg"
             smallest, largest = SENSOR_ARC_RADIUS[part]
             radius = smallest + (largest - smallest) * level
-            label = f"{short} {np.linalg.norm(torque):.0f} Nm (beyond {float(torque_ranges[i]):.0f} Nm)" if torque_level > 1.0 else ""
+            label = (f"{short} {np.linalg.norm(torque):.0f} Nm (beyond {float(torque_ranges[i]):.0f} Nm)"
+                     if torque_level > 1.0 else "")
             axis = rotation @ torque
             axis /= np.linalg.norm(axis)
             start = data.site_xpos[site].copy()
@@ -455,8 +658,19 @@ def show_sensors(scene: mujoco.MjvScene, model: mujoco.MjModel, data: mujoco.MjD
             draw_curved_arrow(scene, centre, axis, radius, SENSOR_TORQUE_RGBA, label)
 
 def reference_error(position: npt.ArrayLike, yaw: float, reference: ReferencePath) -> tuple[float, float, float, float]:
-    """Pelvis error against the reference point at the same time: distance, lateral (+ left of the reference path),
-    longitudinal (+ ahead of the reference point), all in m, and heading (+ turned further left) in degrees."""
+    """Pelvis error against the reference point at the same time.
+
+    Distance, lateral (+ left of the reference path), longitudinal (+ ahead of the reference point), all in m, and
+    heading (+ turned further left) in degrees.
+
+    Args:
+        position: The pelvis position.
+        yaw: The pelvis heading (rad).
+        reference: The reference path.
+
+    Returns:
+        The distance, lateral and longitudinal errors (m) and the heading error (degrees).
+    """
     offset = np.asarray(position, dtype=np.float64) - reference.point()
     longitudinal = offset[0] * math.cos(reference.yaw) + offset[1] * math.sin(reference.yaw)
     lateral = -offset[0] * math.sin(reference.yaw) + offset[1] * math.cos(reference.yaw)
@@ -465,14 +679,36 @@ def reference_error(position: npt.ArrayLike, yaw: float, reference: ReferencePat
 
 
 def reference_offset(position: npt.ArrayLike, yaw: float, reference: ReferencePath | None) -> str:
+    """The position and heading error as two lines of overlay text.
+
+    Args:
+        position: The pelvis position.
+        yaw: The pelvis heading (rad).
+        reference: The reference path, or None.
+
+    Returns:
+        The two lines, or dashes without a reference path.
+    """
     if reference is None:
         return "-\n-"
     distance, lateral, longitudinal, heading = reference_error(position, yaw, reference)
-    return f"{100.0 * distance:.1f} cm (lateral {100.0 * lateral:+.1f}, longitudinal {100.0 * longitudinal:+.1f})\n{heading:+.1f} deg"
+    return (f"{100.0 * distance:.1f} cm (lateral {100.0 * lateral:+.1f}, longitudinal {100.0 * longitudinal:+.1f})\n"
+            f"{heading:+.1f} deg")
 
 
-def mouse_push(model: mujoco.MjModel, data: mujoco.MjData, viewer: mujoco.viewer.Handle) -> tuple[Array, int, Array | None, bool]:
-    """Force and torque of the viewer's Ctrl + drag on the selected body, in the simulation's applied-force layout."""
+def mouse_push(model: mujoco.MjModel, data: mujoco.MjData,
+               viewer: mujoco.viewer.Handle) -> tuple[Array, int, Array | None, bool]:
+    """Force and torque of the viewer's Ctrl + drag on the selected body, in the simulation's applied-force layout.
+
+    Args:
+        model: The viewer's MuJoCo model.
+        data: The viewer's MuJoCo data, whose xfrc_applied is overwritten.
+        viewer: The viewer.
+
+    Returns:
+        The applied forces of every body, the pulled body (0 if none), where to put its label, and whether it is a
+        twist.
+    """
     data.xfrc_applied[:] = 0.0
     with viewer.lock():
         perturb = viewer.perturb
@@ -489,7 +725,16 @@ def mouse_push(model: mujoco.MjModel, data: mujoco.MjData, viewer: mujoco.viewer
 
 def draw_pull_label(scene: mujoco.MjvScene, first: int, data: mujoco.MjData, body: int, position: Array | None,
                     rotating: bool) -> None:
-    """Write the pull's force (or the twist's torque) next to the viewer's red perturbation arrow."""
+    """Write the pull's force (or the twist's torque) next to the viewer's red perturbation arrow.
+
+    Args:
+        scene: The scene to draw into; geoms from first on are replaced.
+        first: How many geoms to keep (the trails).
+        data: The viewer's MuJoCo data.
+        body: The pulled body, 0 for none.
+        position: Where the label goes.
+        rotating: True for a twist.
+    """
     scene.ngeom = first
     if body <= 0:
         return
@@ -499,6 +744,16 @@ def draw_pull_label(scene: mujoco.MjvScene, first: int, data: mujoco.MjData, bod
 
 
 def push_text(model: mujoco.MjModel, data: mujoco.MjData, body: int) -> str:
+    """The overlay line about the mouse pull.
+
+    Args:
+        model: The viewer's MuJoCo model.
+        data: The viewer's MuJoCo data.
+        body: The pulled body, 0 for none.
+
+    Returns:
+        The pull's force and torque, or a hint how to pull.
+    """
     if body <= 0:
         return "Ctrl + right drag on a double-clicked body, or 9"
     force, torque = np.linalg.norm(data.xfrc_applied[body, :3]), np.linalg.norm(data.xfrc_applied[body, 3:])
@@ -507,6 +762,18 @@ def push_text(model: mujoco.MjModel, data: mujoco.MjData, body: int) -> str:
 
 def overlay(env: Env, state: RobotState, reference: ReferencePath | None = None, push: str = "-",
             pattern: str | None = None) -> list[OverlayText]:
+    """The viewer's text: the status block at the top left and the key list at the bottom left.
+
+    Args:
+        env: The environment.
+        state: The robot's state.
+        reference: The reference path, or None.
+        push: The line about pushes.
+        pattern: The running driving pattern and push demo, or None.
+
+    Returns:
+        The two text blocks, as MuJoCo overlay entries.
+    """
     yaw = rot.yaw_of(state.root_quat[:1])
     lin = state.root_lin[0]
     forward = float(torch.cos(yaw) * lin[0] + torch.sin(yaw) * lin[1])
@@ -526,21 +793,33 @@ def overlay(env: Env, state: RobotState, reference: ReferencePath | None = None,
               + (f"{float(env.sim_time()[0]):.1f} s" if math.isinf(env.config.max_episode_seconds)
                  else f"{float(env.sim_time()[0]):.1f} s of {env.config.max_episode_seconds:g} s"))
     return [(mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_TOPLEFT,
-             "Command\nMeasured\nPelvis position\nPelvis orientation\nPosition error\nHeading error\nPush\nEpisode", status),
+             "Command\nMeasured\nPelvis position\nPelvis orientation\nPosition error\nHeading error\nPush\nEpisode",
+             status),
             (mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_BOTTOMLEFT, KEYS_ON_SCREEN, None)]
 
 
-GEOM_FIELDS = ["type", "dataid", "objtype", "objid", "category", "matid", "texid", "texrepeat", "texuniform", "texcoord",
-               "segid", "size", "pos", "mat", "rgba", "emission", "specular", "shininess", "reflectance", "label",
-               "castshadow", "transparent"]
+GEOM_FIELDS = ["type", "dataid", "objtype", "objid", "category", "matid", "texid", "texrepeat", "texuniform",
+               "texcoord", "segid", "size", "pos", "mat", "rgba", "emission", "specular", "shininess", "reflectance",
+               "label", "castshadow", "transparent"]
 
 
 class Recorder:
     """Writes what the viewer shows to an H.264 MP4 at a fixed frame rate in simulation time, rendered off screen.
+
     The camera, trails, arrows, sensor colours, plots and the status text follow the viewer; the key list is left
-    out. Frames are taken on simulation time, so the video plays at real speed even if the viewer stutters."""
+    out. Frames are taken on simulation time, so the video plays at real speed even if the viewer stutters.
+    """
 
     def __init__(self, model: mujoco.MjModel, path: Path, width: int, height: int, fps: float) -> None:
+        """Open an off-screen rendering context and the video file.
+
+        Args:
+            model: The viewer's MuJoCo model.
+            path: The video file.
+            width: Video width (pixels).
+            height: Video height (pixels).
+            fps: Frames per second of simulation time.
+        """
         import imageio_ffmpeg
         from mujoco.egl import GLContext
 
@@ -564,10 +843,26 @@ class Recorder:
         self.writer.send(None)
 
     def due(self, seconds: float) -> bool:
+        """Whether the next frame is due.
+
+        Args:
+            seconds: Simulation time (s).
+
+        Returns:
+            True when a frame should be taken.
+        """
         return seconds * self.fps >= self.frames
 
     def capture(self, data: mujoco.MjData, viewer: mujoco.viewer.Handle, texts: list[OverlayText],
                 plots: LivePlots | None) -> None:
+        """Render what the viewer shows and write it as the next frame.
+
+        Args:
+            data: The viewer's MuJoCo data.
+            viewer: The viewer, for its camera, options and extra geoms.
+            texts: The overlay text to draw.
+            plots: The plots to draw, or None.
+        """
         with viewer.lock():
             for name in ("type", "fixedcamid", "trackbodyid", "distance", "azimuth", "elevation"):
                 setattr(self.camera, name, getattr(viewer.cam, name))
@@ -591,14 +886,30 @@ class Recorder:
         self.frames += 1
 
     def close(self) -> None:
+        """Finish the video file and free the rendering context."""
         self.writer.close()
         self.context.free()
         self.gl.free()
-        print(f"Saved {self.frames / self.fps:.1f} s of video ({self.width}x{self.height}, {self.fps:g} fps) to {self.path}")
+        print(f"Saved {self.frames / self.fps:.1f} s of video ({self.width}x{self.height}, {self.fps:g} fps) "
+              f"to {self.path}")
 
 
 @dataclass
 class Timing:
+    """Frame and physics timing since the last --timing report.
+
+    Attributes:
+        since: When the report period started (perf_counter seconds).
+        sim_start: Physics step count when it started.
+        frames: Frames drawn.
+        steps: Physics steps run.
+        max_steps: Most physics steps in one frame.
+        physics: Time spent stepping physics (s).
+        trails: Time spent rebuilding trails (s).
+        sync: Time spent in viewer.sync (s).
+        frame_max: Longest frame (s).
+        dropped: Simulation time skipped to stay in real time (s).
+    """
     since: float
     sim_start: int = 0
     frames: int = 0
@@ -612,8 +923,18 @@ class Timing:
 
 
 class Player:
+    """One robot in the MuJoCo viewer, driven by keys and driving patterns, disturbed by pushes and mouse pulls."""
     def __init__(self, args: argparse.Namespace, env: Env, policy: FastSac, config: Config,
                  record: tuple[Path, int, int, float] | None) -> None:
+        """Load the viewer's model and set up plots, trails and the optional recorder.
+
+        Args:
+            args: The command line.
+            env: The single-robot environment.
+            policy: The trained policy.
+            config: The settings.
+            record: Video file, width, height and frame rate, or None for no video.
+        """
         self.args, self.env, self.policy = args, env, policy
         self.model = mujoco.MjModel.from_xml_path(str(MODELS / "icub.xml"))
         self.data = mujoco.MjData(self.model)
@@ -631,7 +952,8 @@ class Player:
         self.anchor = True
         self.trail_geoms, self.trail_drawn, self.trail_toggled = 0, -10 ** 9, False
         self.plot_sets = [torque_plots(env.robot.joint_names, env.robot.joint_torque_limits, env.dt),
-                          LivePlots([(label, names, "positive") for label, names in SENSOR_PLOTS], SENSOR_SERIES, env.dt, "%.0f")]
+                          LivePlots([(label, names, "positive") for label, names in SENSOR_PLOTS], SENSOR_SERIES,
+                                    env.dt, "%.0f")]
         self.parts = sensor_parts(self.model)
         self.original_rgba = self.model.geom_rgba.copy()
         self.force_range = float(env.force_range)
@@ -648,6 +970,11 @@ class Player:
         self.timing = Timing(since=time.perf_counter())
 
     def on_key(self, key: int) -> None:
+        """Handle a key from the viewer; runs on the viewer's thread, so most keys are queued.
+
+        Args:
+            key: The key code.
+        """
         if key == PLOT_KEY:
             self.plots = (self.plots + 1) % (len(self.plot_sets) + 1)  # torques, sensors, off
         elif key == TRAIL_KEY:
@@ -665,6 +992,11 @@ class Player:
             self.commands.put(KEYS[key])
 
     def handle_commands(self, viewer: mujoco.viewer.Handle) -> None:
+        """Apply the commands queued by on_key.
+
+        Args:
+            viewer: The viewer.
+        """
         env = self.env
         while not self.commands.empty():
             kind, amount = self.commands.get()
@@ -702,14 +1034,35 @@ class Player:
             print(f"command: forward {self.forward:.2f} m/s, turn {self.turn:.2f} rad/s")
 
     def overlay_texts(self, pulled: int) -> list[OverlayText]:
+        """The overlay text for the current state.
+
+        Args:
+            pulled: The body pulled with the mouse, 0 for none.
+
+        Returns:
+            The text blocks.
+        """
         assert self.result is not None
         label = " + ".join(x for x in (self.pattern, "random pushes" if self.push_demo else None) if x)
         return overlay(self.env, self.result.stepped, self.reference, push_text(self.model, self.data, pulled), label)
 
     def shown_plots(self) -> LivePlots | None:
+        """The plot set being shown.
+
+        Returns:
+            The plots, or None when plots are off.
+        """
         return self.plot_sets[self.plots - 1] if self.plots else None
 
     def step_physics(self, viewer: mujoco.viewer.Handle, due: int, pull: Array, pulled: int) -> None:
+        """Run physics steps: driving pattern, pushes, policy, reference path, trails, plots and video frames.
+
+        Args:
+            viewer: The viewer.
+            due: Number of physics steps to run.
+            pull: The mouse pull's applied forces.
+            pulled: The pulled body, 0 for none.
+        """
         env, model = self.env, self.model
         for _ in range(due):
             if self.pattern:
@@ -746,8 +1099,8 @@ class Player:
             else:
                 target = self.reference.advance()
             _, lateral, longitudinal, heading_error = reference_error(pelvis, pelvis_yaw, self.reference)
-            self.plot_sets[0].add(self.steps * env.dt, np.concatenate((env.torques[0].cpu().numpy(),
-                                                                      [100.0 * lateral, 100.0 * longitudinal, heading_error])))
+            errors = [100.0 * lateral, 100.0 * longitudinal, heading_error]
+            self.plot_sets[0].add(self.steps * env.dt, np.concatenate((env.torques[0].cpu().numpy(), errors)))
             self.plot_sets[1].add(self.steps * env.dt, sensor_values(env.wrench[0].cpu().numpy()))
             self.trail.add(pelvis)
             self.reference_trail.add(target)
@@ -761,6 +1114,14 @@ class Player:
                 self.recorder.capture(self.data, viewer, self.overlay_texts(pulled)[:1], self.shown_plots())
 
     def draw(self, viewer: mujoco.viewer.Handle, pulled: int, label_position: Array | None, rotating: bool) -> None:
+        """Update what the viewer draws: camera, texts, trails, labels, arrows, sensors and plots.
+
+        Args:
+            viewer: The viewer.
+            pulled: The pulled body, 0 for none.
+            label_position: Where the pull's label goes.
+            rotating: True for a twist.
+        """
         env = self.env
         sync_data(env, self.model, self.data)
         viewer.cam.lookat[:] = self.data.qpos[0:3]
@@ -787,6 +1148,11 @@ class Player:
             viewer.clear_figures()
 
     def report_timing(self, now: float) -> None:
+        """Print the timing since the last report and start a new period.
+
+        Args:
+            now: The current perf_counter time (s).
+        """
         t = self.timing
         span, frames = now - t.since, t.frames
         print(f"timing: {frames / span:.0f} fps, frame {1000 * span / frames:.1f} ms average / "
@@ -798,6 +1164,7 @@ class Player:
         self.timing = Timing(since=now, sim_start=self.steps)
 
     def run(self) -> None:
+        """Open the viewer and play until it is closed."""
         env = self.env
         self.obs = env.reset()
         # Start standing and follow only the keys: without a manual command the robot would get the
@@ -809,8 +1176,9 @@ class Player:
             self.timing = Timing(since=time.perf_counter())
             while viewer.is_running():
                 frame_start = time.perf_counter()
-                # One frame: run as many 5 ms physics steps as wall-clock time requires, then draw once. Drawing follows the
-                # screen's own rate and always shows the newest state, while the simulation stays at real-time speed.
+                # One frame: run as many 5 ms physics steps as wall-clock time requires, then draw once. Drawing
+                # follows the screen's own rate and always shows the newest state, while the simulation stays at
+                # real-time speed.
                 self.handle_commands(viewer)
                 pull, pulled, label_position, rotating = mouse_push(self.model, self.data, viewer)
                 due = int((time.perf_counter() - start) * self.factor / env.dt) - self.steps if self.factor > 0 else 1
@@ -838,6 +1206,13 @@ class Player:
 
 
 def sync_data(env: Env, model: mujoco.MjModel, data: mujoco.MjData) -> None:
+    """Copy the robot's state from the GPU into the viewer's MuJoCo data and update its kinematics.
+
+    Args:
+        env: The environment.
+        model: The viewer's MuJoCo model.
+        data: The viewer's MuJoCo data.
+    """
     data.qpos[:] = env.physics.qpos[0].double().cpu().numpy()
     data.qvel[:] = env.physics.qvel[0].double().cpu().numpy()
     mujoco.mj_kinematics(model, data)
@@ -847,6 +1222,7 @@ def sync_data(env: Env, model: mujoco.MjModel, data: mujoco.MjData) -> None:
 
 
 def main() -> None:
+    """Parse the command line and play the checkpoint."""
     parser = argparse.ArgumentParser(
         description="Play a WarpCub checkpoint as one robot in the MuJoCo viewer with the settings its training "
                     "run recorded. " + "; ".join(f"{k.key}: {k.in_help}" for k in KEY_HELP)
@@ -857,7 +1233,8 @@ def main() -> None:
                         help="print frame rate, frame times and real-time speed every 5 s, to find stutter")
     parser.add_argument("--record", metavar="VIDEO.mp4",
                         help="also write what the viewer shows to this MP4 (H.264) until the viewer is closed")
-    parser.add_argument("--record-size", default="1920x1080", metavar="WIDTHxHEIGHT", help="video size (default 1920x1080)")
+    parser.add_argument("--record-size", default="1920x1080", metavar="WIDTHxHEIGHT",
+                        help="video size (default 1920x1080)")
     parser.add_argument("--record-fps", type=float, default=30.0, help="video frame rate (default 30)")
     parser.add_argument("--episode-seconds", type=float, default=float("inf"),
                         help="episode length; by default there is no limit, so the robot only resets after a fall "

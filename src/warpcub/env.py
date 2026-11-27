@@ -1,3 +1,4 @@
+"""The batched walking task: commands, observations, rewards, resets, pushes and training metrics for many iCubs."""
 import math
 from collections import deque
 from dataclasses import dataclass, field, fields
@@ -32,6 +33,34 @@ GAIT_FIELDS = [
 
 @dataclass
 class RobotState:
+    """The state of every robot after a physics step, as training reads it.
+
+    Velocities are in world coordinates; shapes start with the number of robots.
+
+    Attributes:
+        posture_pos: Position of the posture body (the chest), [robots, 3].
+        posture_quat: Its orientation (w, x, y, z), [robots, 4].
+        posture_lin: Its linear velocity, [robots, 3].
+        posture_ang: Its angular velocity, [robots, 3].
+        root_pos: Position of the root link (the pelvis), [robots, 3].
+        root_quat: Its orientation (w, x, y, z), [robots, 4].
+        root_lin: Its linear velocity, [robots, 3].
+        root_ang: Its angular velocity, [robots, 3].
+        head: Position of the head, [robots, 3].
+        com: Centre of mass, [robots, 3].
+        com_vel: Centre-of-mass velocity, [robots, 3].
+        foot_pos: Foot pad positions (their soles), [robots, 4, 3].
+        foot_vel: Foot pad linear velocities, [robots, 4, 3].
+        foot_sensor_pos: Positions of the foot pads' force-torque sensors, [robots, 4, 3].
+        foot_sensor_rot: Their orientations as rotation matrices, [robots, 4, 3, 3].
+        q: Joint angles, [robots, joints].
+        qd: Joint speeds, [robots, joints].
+        wrench: Latched force-torque readings, [robots, sensors, 6].
+        contact_force: Latched vertical contact force per foot pad, [robots, 4].
+        has_support: Whether any foot pad is loaded, [robots].
+        support_centroid: Load-weighted centre of the loaded foot pads, [robots, 3].
+        support_extent: Horizontal distance from that centre to the farthest loaded pad, [robots].
+    """
     posture_pos: torch.Tensor
     posture_quat: torch.Tensor
     posture_lin: torch.Tensor
@@ -56,11 +85,26 @@ class RobotState:
     support_extent: torch.Tensor
 
     def clone(self) -> "RobotState":
+        """A copy that shares no memory with the simulation or the latched sensors.
+
+        Returns:
+            The copy.
+        """
         return RobotState(**{f.name: getattr(self, f.name).clone() for f in fields(self)})
 
 
 @dataclass
 class StepResult:
+    """What Env.step returns.
+
+    Attributes:
+        obs: Observations to act on next, after any resets, [robots, obs_size].
+        next_obs: Observations of the state this step reached, before resets (for learning), [robots, obs_size].
+        stepped: The state this step reached, before resets.
+        reward: This step's rewards, fall penalty included, [robots].
+        fallen: Robots that fell this step, [robots].
+        done: Robots whose episode ended (fell or ran out of time), [robots].
+    """
     obs: torch.Tensor
     next_obs: torch.Tensor
     stepped: RobotState
@@ -71,6 +115,16 @@ class StepResult:
 
 @dataclass
 class GaitContacts:
+    """Planned and actual foot contacts of one step, shared by the gait and swing reward terms.
+
+    Attributes:
+        desired: Feet the gait timetable wants on the ground (LEFT, RIGHT or both), [robots].
+        segment: Running number of the current timetable phase, -1 while standing, [robots].
+        walking: Robots walking with a running gait clock, [robots].
+        left_contact: Whether the left foot touches the ground, [robots].
+        right_contact: Whether the right foot touches the ground, [robots].
+        actual: Feet actually on the ground (LEFT, RIGHT, both or 0), [robots].
+    """
     desired: torch.Tensor
     segment: torch.Tensor
     walking: torch.Tensor
@@ -81,6 +135,24 @@ class GaitContacts:
 
 @dataclass
 class RewardDiagnostics:
+    """Per-robot quantities of one step that the metrics record besides the reward terms.
+
+    Attributes:
+        walking: Robots with a walking command.
+        leg_joint_speed: Mean absolute leg joint speed (rad/s).
+        forward_speed: Measured forward speed in the heading frame (m/s).
+        forward_command: Commanded forward speed (m/s).
+        linear_error: Size of the velocity tracking error (m/s).
+        yaw_error: Absolute turn-rate error (rad/s).
+        linear_score: Velocity tracking score, exp(-error^2 / tracking_sigma).
+        yaw_rate: Measured turn rate (rad/s).
+        yaw_command: Commanded turn rate (rad/s).
+        touchdowns: Feet that landed this step.
+        touchdown_air_time: Air time of the feet that landed (s).
+        double_support: Both feet on the ground.
+        single_support: Exactly one foot on the ground.
+        swing_clearance: Height of the lifted foot above the standing foot in single support, else 0 (m).
+    """
     walking: torch.Tensor
     leg_joint_speed: torch.Tensor
     forward_speed: torch.Tensor
@@ -99,6 +171,16 @@ class RewardDiagnostics:
 
 @dataclass
 class GroupMetrics:
+    """Metric sums since the last reset_metrics, for the training or the evaluation robots.
+
+    Attributes:
+        terms: Each reward term, summed over robot-steps.
+        gait: The gait statistics of GAIT_FIELDS, summed over robot-steps.
+        steps: Robot-steps counted.
+        reward: Total reward, summed over robot-steps.
+        finished_steps: Lengths of the episodes that ended, one tensor per step with endings.
+        finished_returns: Their returns.
+    """
     terms: dict[str, torch.Tensor]
     gait: dict[str, torch.Tensor]
     steps: torch.Tensor
@@ -124,6 +206,19 @@ RATE_MODE_MAX_LAG = math.radians(170)  # largest heading error allowed in play's
 
 
 def ideal_heading_change(error: torch.Tensor, gain: float, limit: torch.Tensor, duration: torch.Tensor) -> torch.Tensor:
+    """How far an ideal robot would have turned after duration, following the heading controller.
+
+    The controller turns at gain times the remaining error, capped at limit.
+
+    Args:
+        error: Heading change to make (rad).
+        gain: Controller gain (1/s).
+        limit: Largest turn rate (rad/s).
+        duration: Time since the command started (s).
+
+    Returns:
+        The heading change made so far (rad), with the sign of error; 0 where gain, limit or duration is not positive.
+    """
     size = error.abs()
     gain_t = torch.as_tensor(gain, device=error.device, dtype=error.dtype)
     safe_gain = torch.clamp(gain_t, min=1e-12)
@@ -140,16 +235,43 @@ def ideal_heading_change(error: torch.Tensor, gain: float, limit: torch.Tensor, 
 
 
 def rotate_to_heading(x: torch.Tensor, y: torch.Tensor, yaw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate horizontal vectors into the heading frame.
+
+    Args:
+        x: World x components.
+        y: World y components.
+        yaw: Headings (rad).
+
+    Returns:
+        The forward and the sideways (left) components.
+    """
     c, s = torch.cos(yaw), torch.sin(yaw)
     return c * x + s * y, -s * x + c * y
 
 
 def pendulum_time_constant(height: torch.Tensor, gravity: float) -> torch.Tensor:
+    """Time constant sqrt(height / g) of an inverted pendulum, 0 for heights up to 1 mm.
+
+    Args:
+        height: Pendulum heights (m).
+        gravity: Size of gravity (m/s^2).
+
+    Returns:
+        The time constants (s).
+    """
     return torch.where(height > 1e-3, torch.sqrt(torch.clamp(height, min=1e-9) / gravity), torch.zeros_like(height))
 
 
 class Env:
+    """The walking task for many iCubs simulated in parallel on one GPU."""
     def __init__(self, config: Config, num_envs: int | None = None, training: bool = False) -> None:
+        """Load the robot, start the simulation and allocate the per-robot state.
+
+        Args:
+            config: The settings.
+            num_envs: Number of robots, or None for config.num_envs.
+            training: Training mode: some robots become evaluators that act without exploration noise.
+        """
         self.config = config
         self.device = torch.device(config.device)
         if self.device.type == "cuda" and self.device.index is None:
@@ -175,6 +297,7 @@ class Env:
         self.reset_metrics()
 
     def setup_constants(self) -> None:
+        """Build the masks, scales and sizes that stay fixed during a run."""
         c = self.config
         r = self.robot
         d = self.device
@@ -193,10 +316,12 @@ class Env:
         self.down = torch.tensor([0.0, 0.0, -1.0], device=d, dtype=torch.float32)
         self.force_range = r.body_weight * float(c.force_sensor_range_weights)
         levers = [r.foot_pad_half_length if "foot" in s else r.hip_to_foot_pad_distance for s in sensors]
-        self.torque_range = torch.tensor([self.force_range * lever for lever in levers], device=d, dtype=torch.float32).view(1, -1, 1)
+        self.torque_range = torch.tensor([self.force_range * lever for lever in levers], device=d,
+                                         dtype=torch.float32).view(1, -1, 1)
         self.target_height = float(c.target_height)
         self.reward_scale = self.dt if c.reward_scale_by_timestep else 1.0
-        fixed_entries = sum(len(signs) for group in (MIRROR_SIGNS_BEFORE_SENSORS, MIRROR_SIGNS_AFTER_SENSORS) for signs in group.values())
+        fixed_entries = sum(len(signs) for group in (MIRROR_SIGNS_BEFORE_SENSORS, MIRROR_SIGNS_AFTER_SENSORS)
+                            for signs in group.values())
         self.obs_size = fixed_entries + len(sensors) * 6 + 2 * self.joint_count
         self.action_size = self.joint_count
         evaluators = max(min(int(c.evaluation_robots), self.num_envs - 1), 0) if self.training else 0
@@ -206,6 +331,7 @@ class Env:
         self.sensor_period_steps = max(1, int(round(1.0 / (rate * self.dt)))) if rate > 0 else 1
 
     def setup_state(self) -> None:
+        """Allocate the per-robot state: commands, heading control, gait timers, previous actions and sensors."""
         n, j, d = self.num_envs, self.joint_count, self.device
         self.steps = torch.zeros(n, dtype=torch.long, device=d)
         self.episode_return = torch.zeros(n, device=d, dtype=torch.float32)
@@ -240,25 +366,63 @@ class Env:
         self.contact_force = torch.zeros(n, len(self.robot.foot_pad_body_ids), device=d, dtype=torch.float32)
 
     def uniform(self, shape: tuple[int, ...], low: float, high: float) -> torch.Tensor:
+        """Uniform random numbers in [low, high) from the environment's generator.
+
+        Args:
+            shape: Shape of the result.
+            low: Lower bound.
+            high: Upper bound.
+
+        Returns:
+            The random numbers.
+        """
         return low + (high - low) * torch.rand(shape, generator=self.generator, device=self.device)
 
     def push_curriculum_active(self) -> bool:
+        """Whether the push strength ramps up with survival.
+
+        Returns:
+            True when the settings define a survival range for the push curriculum.
+        """
         c = self.config
         return c.max_episode_seconds > 0 and c.push_curriculum_full_survival > c.push_curriculum_start_survival
 
     def counts_as_standing(self, forward: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
+        """Which commands are small enough to count as standing still.
+
+        Args:
+            forward: Forward speed commands (m/s).
+            yaw: Turn rate commands (rad/s).
+
+        Returns:
+            True where both are below their standing thresholds.
+        """
         c = self.config
         still_f = (forward == 0) | (forward.abs() < c.standing_forward_threshold)
         still_y = (yaw == 0) | (yaw.abs() < c.standing_yaw_threshold)
         return still_f & still_y
 
     def gait_cycle(self, standing: torch.Tensor) -> torch.Tensor:
-        """Length of one gait cycle (two steps) in seconds: gait_cycle_seconds while walking,
-        0 while standing, which stops the clock (its sin/cos inputs are zeroed in observation())."""
+        """Length of one gait cycle (two steps) in seconds.
+
+        gait_cycle_seconds while walking, 0 while standing, which stops the clock (its sin/cos inputs are zeroed in
+        get_robot_observation()).
+
+        Args:
+            standing: Robots with a standing command.
+
+        Returns:
+            The cycle lengths (s).
+        """
         seconds = max(float(self.config.gait_cycle_seconds), 0.0)
         return torch.where(standing, 0.0, seconds)
 
     def assign_commands(self, ids: torch.Tensor) -> None:
+        """Give robots new commands (fixed, manual or random) and reset their heading control and gait period.
+
+        Args:
+            ids: Robot indices.
+        """
         if ids.numel() == 0:
             return
         self.heading_active[ids] = False
@@ -278,6 +442,11 @@ class Env:
         self.gait_period[ids] = self.gait_cycle(self.standing[ids])
 
     def assign_fixed_commands(self, ids: torch.Tensor) -> None:
+        """Commands set with set_fixed_commands, as the test scripts use.
+
+        Args:
+            ids: Robot indices.
+        """
         c = self.config
         assert self.fixed is not None
         forward = self.fixed["forward"][ids]
@@ -295,9 +464,15 @@ class Env:
         if c.heading_command:
             self.heading_active[ids] = ~standing
             self.heading_offset[ids] = torch.where(standing, torch.zeros_like(turn), turn)
-            self.heading_limit[ids] = torch.where(standing, torch.zeros_like(turn), torch.full_like(turn, c.command_yaw_range))
+            self.heading_limit[ids] = torch.where(standing, torch.zeros_like(turn),
+                                                  torch.full_like(turn, c.command_yaw_range))
 
     def assign_manual_command(self, ids: torch.Tensor) -> None:
+        """The command set with set_manual_command, as play's keys use.
+
+        Args:
+            ids: Robot indices.
+        """
         c = self.config
         assert self.manual_command is not None
         forward, yaw, standing = self.manual_command
@@ -314,6 +489,14 @@ class Env:
             self.heading_limit[ids] = math.inf
 
     def assign_random_commands(self, ids: torch.Tensor) -> None:
+        """Random training commands.
+
+        A robot stands with probability standing_fraction; otherwise it gets a forward speed and a turn: a heading
+        change with heading_command, else a turn rate. Commands too small to walk count as standing.
+
+        Args:
+            ids: Robot indices.
+        """
         c = self.config
         k = ids.numel()
         forward = torch.zeros(k, device=self.device)
@@ -355,23 +538,62 @@ class Env:
         self.heading_limit[ids] = limit
 
     def start_gait_clock(self, ids: torch.Tensor) -> None:
+        """Start the robots' gait clocks, at a random phase when gait_random_phase is set.
+
+        Args:
+            ids: Robot indices.
+        """
         if self.config.gait_random_phase:
             self.phase_offset[ids] = self.uniform((ids.numel(),), 0.0, 1.0)
         else:
             self.phase_offset[ids] = 0.0
 
     def clock_time(self, time: torch.Tensor) -> torch.Tensor:
+        """Gait clock time: the episode time shifted by each robot's phase offset.
+
+        Args:
+            time: Episode times (s).
+
+        Returns:
+            The clock times (s).
+        """
         return time + self.phase_offset * self.gait_period
 
     def gait_phase(self, time: torch.Tensor) -> torch.Tensor:
+        """Position in the gait cycle, from 0 to 1; 0 while standing.
+
+        Args:
+            time: Episode times (s).
+
+        Returns:
+            The phases.
+        """
         period = self.gait_period
         cycles = self.clock_time(time) / torch.clamp(period, min=1e-9)
         return torch.where(period > 0, cycles - torch.floor(cycles), torch.zeros_like(cycles))
 
     def sim_time(self) -> torch.Tensor:
+        """Time since each robot's episode started.
+
+        Returns:
+            The times (s).
+        """
         return self.steps.float() * self.dt
 
     def update_heading(self, state: RobotState, ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance the heading controller and set the turn-rate commands from it.
+
+        A new heading command starts from the current heading; play's turn-rate mode moves the reference heading at the
+        commanded rate.
+
+        Args:
+            state: The robots' state.
+            ids: Only these robots (just reset), or None for all; None also advances the turn-rate reference (once
+                per step).
+
+        Returns:
+            The robots under heading control, and their absolute heading error (rad).
+        """
         active = self.heading_active
         if ids is not None:
             only_ids = torch.zeros_like(active)
@@ -402,6 +624,13 @@ class Env:
         return active, error.abs()
 
     def expected_turn(self) -> torch.Tensor:
+        """How far each robot should have turned so far if it followed its turn command perfectly.
+
+        Used only for the turn-response metric.
+
+        Returns:
+            The expected turns (rad).
+        """
         time = self.sim_time()
         seconds = time - self.heading_start
         ideal = self.heading_rate * seconds + ideal_heading_change(
@@ -409,6 +638,11 @@ class Env:
         return torch.where(self.heading_active & self.heading_set, ideal, self.turns[:, 0])
 
     def observe_robot_state(self) -> RobotState:
+        """Read the current state of every robot from the simulation.
+
+        Returns:
+            The state.
+        """
         p = self.physics
         r = self.robot
         foot_pos = p.xpos[:, r.foot_pad_body_ids]
@@ -439,12 +673,33 @@ class Env:
             support_extent=support_extent)
 
     def fallen(self, state: RobotState) -> torch.Tensor:
-        c = self.config
-        return (state.posture_pos[:, 2] < c.fall_height_threshold) | (rot.tilt_of(state.posture_quat) > c.fall_tilt_threshold_rad)
+        """Which robots fell: posture body too low or tilted too far.
 
-    def support(self, wrench: torch.Tensor, foot_pos: torch.Tensor, threshold: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """What the robot stands on, from the foot-pad force sensors: whether any pad is loaded, the load-weighted
-        centre of the loaded pads, and the distance to the farthest one."""
+        Args:
+            state: The robots' state.
+
+        Returns:
+            True for fallen robots.
+        """
+        c = self.config
+        too_low = state.posture_pos[:, 2] < c.fall_height_threshold
+        return too_low | (rot.tilt_of(state.posture_quat) > c.fall_tilt_threshold_rad)
+
+    def support(self, wrench: torch.Tensor, foot_pos: torch.Tensor,
+                threshold: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """What the robot stands on, from the foot-pad force sensors.
+
+        Whether any pad is loaded, the load-weighted centre of the loaded pads, and the distance to the farthest one.
+
+        Args:
+            wrench: Force-torque readings, [robots, sensors, 6].
+            foot_pos: Foot pad positions, [robots, 4, 3].
+            threshold: Vertical force (N) above which a pad counts as loaded.
+
+        Returns:
+            Whether any pad is loaded, the centre [robots, 3], and the horizontal distance to the farthest loaded
+            pad (m).
+        """
         loads = wrench[:, self.pad_sensor, 2].abs()
         loaded = loads > threshold
         weights = torch.where(loaded, loads, torch.zeros_like(loads))
@@ -456,6 +711,15 @@ class Env:
         return has, centroid, extent
 
     def zmp(self, state: RobotState, threshold: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Zero-moment point of the ground reaction, from the foot-pad force-torque sensors.
+
+        Args:
+            state: The robots' state.
+            threshold: Vertical force (N) above which a pad counts.
+
+        Returns:
+            Whether the total vertical force is above threshold, and the point's world x and y (m).
+        """
         sensor = state.foot_sensor_rot
         wrench = state.wrench[:, self.pad_sensor]
         force = -(sensor @ wrench[..., :3].unsqueeze(-1)).squeeze(-1)
@@ -481,10 +745,18 @@ class Env:
     #   commands               2   requested forward speed and turn rate
     #   gait clock             2   sin, cos of the timetable phase; 0 while standing
     #   state phase            2   sin, cos of where the body actually is in its step
-    #   ZMP                    3   zero-moment point vs the feet (forward, sideways) and a valid flag of 1; 0 if not valid
+    #   ZMP                    3   zero-moment point vs the feet (forward, sideways) and a valid flag of 1;
+    #                              0 if not valid
     #   joints                64   32 joint angles / half their range and 32 joint speeds / speed limit, interleaved
     def get_robot_observation(self, state: RobotState) -> torch.Tensor:
-        """The numbers the policy sees for each robot, each scaled to (-1, 1)."""
+        """The numbers the policy sees for each robot, each scaled to (-1, 1).
+
+        Args:
+            state: The robots' state.
+
+        Returns:
+            The observations in the layout above, [robots, obs_size].
+        """
         c = self.config
         pos, quat, lin, ang = state.root_pos, state.root_quat, state.root_lin, state.root_ang
         yaw = rot.yaw_of(quat)
@@ -534,7 +806,18 @@ class Env:
         return torch.cat(parts, 1)
 
     def state_phase(self, state: RobotState, yaw: torch.Tensor) -> torch.Tensor:
-        """real state phase of the robot."""
+        """Real state phase of the robot.
+
+        The inverted-pendulum phase of the centre of mass over the stance foot, from the body's motion rather than the
+        gait clock.
+
+        Args:
+            state: The robots' state.
+            yaw: Their headings (rad).
+
+        Returns:
+            The phase as (sin, cos), [robots, 2]; 0 when no foot is loaded.
+        """
         loads = state.wrench[:, self.pad_sensor, 2].abs()
         left_load = (loads * self.foot_left).sum(1)
         right_load = loads.sum(1) - left_load
@@ -554,7 +837,16 @@ class Env:
         return torch.where((total > 0).unsqueeze(1), values, torch.zeros_like(values))
 
     def desired_contacts(self, time: torch.Tensor, period: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """According to the gait, which feet should be on the ground right now."""
+        """According to the gait, which feet should be on the ground right now.
+
+        Args:
+            time: Gait clock times (s).
+            period: Gait cycle lengths (s), 0 while standing.
+
+        Returns:
+            The desired contacts (LEFT, RIGHT or both) and the running number of the timetable phase (-1 while
+            standing).
+        """
         c = self.config
         valid = period > 0
         safe = torch.clamp(period, min=1e-9)
@@ -571,6 +863,16 @@ class Env:
         return contacts, segment
 
     def compute_reward(self, state: RobotState) -> tuple[torch.Tensor, dict[str, torch.Tensor], RewardDiagnostics]:
+        """Compute every reward term, the total reward and the diagnostics for the metrics.
+
+        Also advances the gait timers (air time, contacts, swing state), so it must run exactly once per step.
+
+        Args:
+            state: The robots' state after the step.
+
+        Returns:
+            The total (rewards minus penalties), the scaled terms by name in TERMS order, and the diagnostics.
+        """
         c = self.config
         roll, pitch = rot.roll_pitch_of(state.posture_quat)
         joint_terms, leg_speed = self.compute_joint_terms(state)
@@ -586,7 +888,18 @@ class Env:
                                       **tracking_diagnostics, **gait_diagnostics, **swing_diagnostics)
         return total, t, diagnostics
 
-    def compute_posture_terms(self, state: RobotState, roll: torch.Tensor, pitch: torch.Tensor) -> dict[str, torch.Tensor]:
+    def compute_posture_terms(self, state: RobotState, roll: torch.Tensor,
+                              pitch: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Posture penalties: vertical speed, tilt rate, uprightness, head offset and chest height.
+
+        Args:
+            state: The robots' state.
+            roll: Roll of the posture body (rad).
+            pitch: Pitch of the posture body (rad).
+
+        Returns:
+            The unscaled terms by name.
+        """
         c = self.config
         rate = state.posture_ang
         head = rot.quat_rotate_inverse(state.posture_quat, state.head - state.posture_pos)
@@ -599,6 +912,14 @@ class Env:
         }
 
     def compute_joint_terms(self, state: RobotState) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Joint penalties: torque, action rate, speed, acceleration, jerk and deviation from the reference pose.
+
+        Args:
+            state: The robots' state.
+
+        Returns:
+            The unscaled terms by name, and the mean absolute leg joint speed (rad/s).
+        """
         c = self.config
         dt = self.dt
         velocity = state.qd
@@ -626,8 +947,17 @@ class Env:
         return terms, leg_speed
 
     def compute_tracking_terms(self, state: RobotState) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """Velocity tracking rewards for the forward speed and turn rate commands.
+
+        Args:
+            state: The robots' state.
+
+        Returns:
+            The unscaled terms by name, and the tracking diagnostics.
+        """
         c = self.config
-        forward_speed, lateral_speed = rotate_to_heading(state.root_lin[:, 0], state.root_lin[:, 1], rot.yaw_of(state.root_quat))
+        forward_speed, lateral_speed = rotate_to_heading(
+            state.root_lin[:, 0], state.root_lin[:, 1], rot.yaw_of(state.root_quat))
         yaw_rate = state.root_ang[:, 2]
         yaw_rate_error = self.yaw_rate - yaw_rate
         sigma = c.tracking_sigma if c.tracking_sigma > 0 else 1.0
@@ -644,7 +974,18 @@ class Env:
             yaw_rate=yaw_rate, yaw_command=self.yaw_rate.clone())
         return terms, diagnostics
 
-    def compute_gait_terms(self, state: RobotState) -> tuple[dict[str, torch.Tensor], GaitContacts, dict[str, torch.Tensor]]:
+    def compute_gait_terms(
+            self, state: RobotState) -> tuple[dict[str, torch.Tensor], GaitContacts, dict[str, torch.Tensor]]:
+        """Gait terms from the timetable: stance, flight, phase changes, air time, contact count and contact force.
+
+        Updates the contact and air-time timers.
+
+        Args:
+            state: The robots' state.
+
+        Returns:
+            The unscaled terms by name, the planned and actual contacts, and the gait diagnostics.
+        """
         c = self.config
         n = self.num_envs
         dt = self.dt
@@ -679,7 +1020,8 @@ class Env:
             matches = ((clock_contacts & foot) != 0) == ((desired & foot) != 0)
             contact_number += 0.5 * torch.where(matches, 1.0, c.feet_contact_number_mismatch)
         contact_number = torch.where(walking | self.standing, contact_number, 0.0)
-        phase_change = walking & (clock_contacts == desired) & (self.gait_contacts >= 0) & (self.gait_contacts != desired) & (segment != self.rewarded_segment)
+        phase_change = (walking & (clock_contacts == desired) & (self.gait_contacts >= 0)
+                        & (self.gait_contacts != desired) & (segment != self.rewarded_segment))
         self.rewarded_segment = torch.where(phase_change, segment, self.rewarded_segment)
         self.gait_contacts = clock_contacts
         air_score = torch.zeros(n, device=self.device)
@@ -702,11 +1044,25 @@ class Env:
         }
         gait = GaitContacts(desired=desired, segment=segment, walking=walking, left_contact=left_contact,
                                right_contact=right_contact, actual=actual)
-        diagnostics = dict(touchdowns=touchdowns, touchdown_air_time=touchdown_air, double_support=actual == (LEFT | RIGHT))
+        diagnostics = dict(touchdowns=touchdowns, touchdown_air_time=touchdown_air,
+                           double_support=actual == (LEFT | RIGHT))
         return terms, gait, diagnostics
 
     def compute_swing_terms(self, state: RobotState, gait: GaitContacts, roll: torch.Tensor,
                             pitch: torch.Tensor) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """Swing-foot clearance reward and penalty.
+
+        Updates the swing timers.
+
+        Args:
+            state: The robots' state.
+            gait: This step's planned and actual contacts.
+            roll: Roll of the posture body (rad).
+            pitch: Pitch of the posture body (rad).
+
+        Returns:
+            The unscaled terms by name, and the swing diagnostics.
+        """
         c = self.config
         heights = state.foot_pos[..., 2]
         lowest_left = heights[:, self.foot_left].min(1).values
@@ -721,7 +1077,8 @@ class Env:
             self.swing_lifted = torch.where(new_segment, False, self.swing_lifted)
             self.swing_spoiled = torch.where(new_segment, False, self.swing_spoiled)
             swing_contact = torch.where(left_swings, gait.left_contact, gait.right_contact)
-            self.swing_spoiled = torch.where(active & swing_contact, self.swing_spoiled | self.swing_lifted, self.swing_spoiled)
+            self.swing_spoiled = torch.where(active & swing_contact, self.swing_spoiled | self.swing_lifted,
+                                             self.swing_spoiled)
             lifting = active & ~swing_contact & ~self.swing_spoiled
             self.swing_lifted = torch.where(lifting, True, self.swing_lifted)
             if c.swing_height_max_tilt > 0:
@@ -738,10 +1095,19 @@ class Env:
             "swing_height": c.swing_height_weight * swing_score,
             "swing_height_penalty": c.swing_height_penalty_weight * swing_height_error,
         }
-        diagnostics = dict(single_support=single_actual, swing_clearance=torch.where(single_actual, actual_clearance, 0.0))
+        diagnostics = dict(single_support=single_actual,
+                           swing_clearance=torch.where(single_actual, actual_clearance, 0.0))
         return terms, diagnostics
 
     def compute_capture_point_terms(self, state: RobotState) -> dict[str, torch.Tensor]:
+        """Capture-point reward: how close the capture point stays to the centre of the support.
+
+        Args:
+            state: The robots' state.
+
+        Returns:
+            The unscaled term by name.
+        """
         c = self.config
         centroid, extent = state.support_centroid, state.support_extent
         usable = state.has_support & (extent > 1e-3)
@@ -753,6 +1119,7 @@ class Env:
         return {"capture_point": c.capture_point_weight * capture}
 
     def reset_metrics(self) -> None:
+        """Start new metric sums for the training and the evaluation robots."""
         def zeros() -> torch.Tensor:
             return torch.zeros((), device=self.device, dtype=torch.float64)
 
@@ -763,8 +1130,17 @@ class Env:
         self.negative_steps = zeros()
         self.worst_reward = zeros()
 
-    def record_step_metrics(self, terms: dict[str, torch.Tensor], diagnostics: RewardDiagnostics, heading_active: torch.Tensor,
-                            heading_error: torch.Tensor, reward: torch.Tensor) -> None:
+    def record_step_metrics(self, terms: dict[str, torch.Tensor], diagnostics: RewardDiagnostics,
+                            heading_active: torch.Tensor, heading_error: torch.Tensor, reward: torch.Tensor) -> None:
+        """Add this step's reward terms and gait statistics to the metric sums.
+
+        Args:
+            terms: The scaled reward terms by name.
+            diagnostics: This step's diagnostics.
+            heading_active: Robots under heading control.
+            heading_error: Their absolute heading error (rad).
+            reward: The total reward per robot.
+        """
         expected = self.expected_turn()
         walking = diagnostics.walking
         standing = ~walking
@@ -803,6 +1179,13 @@ class Env:
             g["standing_leg_joint_speed"] += (diagnostics.leg_joint_speed.double() * sm).sum()
 
     def reset_robots(self, ids: torch.Tensor) -> None:
+        """Restart robots in a randomized reference pose with fresh timers, sensors and commands.
+
+        Writes the start state into the simulation; run physics.step1 afterwards to update what depends on it.
+
+        Args:
+            ids: Robot indices.
+        """
         if ids.numel() == 0:
             return
         c = self.config
@@ -817,7 +1200,10 @@ class Env:
         q = self.robot.reference_positions.unsqueeze(0).repeat(k, 1)
         if position_noise > 0:
             q = q + self.uniform((k, self.joint_count), -position_noise, position_noise)
-        qd = self.uniform((k, self.joint_count), -velocity_noise, velocity_noise) if velocity_noise > 0 else torch.zeros(k, self.joint_count, device=self.device)
+        if velocity_noise > 0:
+            qd = self.uniform((k, self.joint_count), -velocity_noise, velocity_noise)
+        else:
+            qd = torch.zeros(k, self.joint_count, device=self.device)
         q = self.flatten_feet(q, quat)
         qpos = p.qpos[ids]
         qpos[:, 0:3] = torch.tensor([0.0, 0.0, self.robot.reference_pose_root_height], device=self.device)
@@ -852,6 +1238,15 @@ class Env:
         self.start_gait_clock(ids)
 
     def flatten_feet(self, q: torch.Tensor, base_quat: torch.Tensor) -> torch.Tensor:
+        """Set each leg's ankle pitch and roll so its sole is parallel to the floor.
+
+        Args:
+            q: Joint angles, changed in place, [robots, joints].
+            base_quat: Root orientations (w, x, y, z), [robots, 4].
+
+        Returns:
+            q.
+        """
         index = {name: i for i, name in enumerate(self.robot.joint_names)}
         sole = torch.tensor([0.0, 0.0, 1.0], device=self.device).expand(q.shape[0], 3)
         for chain in self.robot.leg_joint_chains:
@@ -865,11 +1260,18 @@ class Env:
             third = torch.linalg.cross(roll_axis_t, pitch_axis_t)
             side = -1.0 if float(torch.dot(sole[0], third)) < 0 else 1.0
             normal = side * rot.quat_rotate_inverse(leg, sole)
-            q[:, index[roll.name]] = torch.clamp(-torch.asin(torch.clamp(normal @ pitch_axis_t, -1.0, 1.0)), roll.lower, roll.upper)
-            q[:, index[pitch.name]] = torch.clamp(torch.atan2(normal @ roll_axis_t, normal @ third), pitch.lower, pitch.upper)
+            roll_angle = -torch.asin(torch.clamp(normal @ pitch_axis_t, -1.0, 1.0))
+            pitch_angle = torch.atan2(normal @ roll_axis_t, normal @ third)
+            q[:, index[roll.name]] = torch.clamp(roll_angle, roll.lower, roll.upper)
+            q[:, index[pitch.name]] = torch.clamp(pitch_angle, pitch.lower, pitch.upper)
         return q
 
     def apply_pushes(self) -> torch.Tensor:
+        """Push the robots whose push is due: replace their horizontal velocity with a random one.
+
+        Returns:
+            Indices of the pushed robots.
+        """
         c = self.config
         if c.push_interval_seconds <= 0 or c.push_velocity <= 0:
             return torch.zeros(0, dtype=torch.long, device=self.device)
@@ -889,6 +1291,11 @@ class Env:
         return ids
 
     def record_finished_episodes(self, ids: torch.Tensor) -> None:
+        """Record the length and return of episodes that just ended, and their survival for the push curriculum.
+
+        Args:
+            ids: Robots whose episode ended.
+        """
         lengths = self.steps[ids]
         returns = self.episode_return[ids]
         evaluators = self.evaluator[ids]
@@ -899,6 +1306,11 @@ class Env:
         self.record_survival(lengths)
 
     def record_survival(self, steps: torch.Tensor) -> None:
+        """Update the push curriculum from whether recent episodes lasted to the time limit.
+
+        Args:
+            steps: Lengths of the episodes that just ended.
+        """
         c = self.config
         if not self.push_curriculum_active():
             return
@@ -916,11 +1328,17 @@ class Env:
             self.push_scale = min(max((survival - start) / (full - start), 0.0), 1.0)
 
     def latch_sensors(self) -> None:
+        """Read the force-torque sensors (at force_torque_update_rate) and the foot contact forces."""
         if self.global_step % self.sensor_period_steps == 0:
             self.wrench = self.physics.get_wrenches()
         self.contact_force = self.physics.get_foot_contact_forces()
 
     def reset(self) -> torch.Tensor:
+        """Restart every robot.
+
+        Returns:
+            Their first observations.
+        """
         ids = torch.arange(self.num_envs, device=self.device)
         self.reset_robots(ids)
         self.physics.step1()
@@ -929,6 +1347,14 @@ class Env:
         return self.get_robot_observation(state)
 
     def step(self, action: torch.Tensor) -> StepResult:
+        """Apply actions for one physics step, then compute rewards, restart finished robots and push.
+
+        Args:
+            action: Actions in [-1, 1] (clipped), scaled by the joint torque limits.
+
+        Returns:
+            The step's observations, rewards and episode endings.
+        """
         c = self.config
         action = torch.clamp(action, -1.0, 1.0)
         self.previous_action = self.action
@@ -980,9 +1406,21 @@ class Env:
         return StepResult(obs=obs, next_obs=next_obs, stepped=stepped, reward=reward, fallen=fallen, done=done)
 
     def set_fixed_commands(self, forward: torch.Tensor, turn: torch.Tensor) -> None:
+        """Give each robot a fixed command from its next reset on, as the test scripts do.
+
+        Args:
+            forward: Forward speeds (m/s).
+            turn: Heading changes with heading_command (rad), else turn rates (rad/s).
+        """
         self.fixed = {"forward": forward.to(self.device, torch.float32), "turn": turn.to(self.device, torch.float32)}
 
     def set_manual_command(self, forward: float, yaw: float) -> None:
+        """Give every robot the same command now, as play's keys do; small commands count as standing.
+
+        Args:
+            forward: Forward speed (m/s).
+            yaw: Turn rate (rad/s).
+        """
         standing = bool(self.counts_as_standing(torch.tensor(forward), torch.tensor(yaw)))
         if standing:
             forward, yaw = 0.0, 0.0
@@ -991,8 +1429,15 @@ class Env:
         self.assign_commands(ids)
 
     def update_manual_rate(self, forward: float, yaw: float) -> None:
-        """Change play's forward speed and turn rate in place, for driving patterns: the reference heading keeps
-        its value and advances at the new rate (set_manual_command would restart it from the robot's heading)."""
+        """Change play's forward speed and turn rate in place, for driving patterns.
+
+        The reference heading keeps its value and advances at the new rate (set_manual_command would restart it from the
+        robot's heading).
+
+        Args:
+            forward: Forward speed (m/s).
+            yaw: Turn rate (rad/s).
+        """
         self.manual_command = (float(forward), float(yaw), False)
         self.forward[:] = float(forward)
         self.heading_rate[:] = float(yaw)
@@ -1000,6 +1445,14 @@ class Env:
             self.yaw_rate[:] = float(yaw)
 
     def mirror_matrices(self) -> tuple[torch.Tensor, torch.Tensor, float]:
+        """Build the matrices that turn an observation and an action into those of the mirrored robot.
+
+        Returns:
+            The observation matrix, the action matrix, and how far mirroring an observation twice is from the identity.
+
+        Raises:
+            RuntimeError: If mirroring twice does not restore the original.
+        """
         r = self.robot
         assert r.mirror_symmetry is not None, "mirror_matrices() needs config.mirror_symmetry"
         mirror = r.mirror_symmetry
@@ -1039,9 +1492,19 @@ class Env:
         return state, action, state_error
 
     def curriculum_state(self) -> dict[str, float]:
+        """The curriculum state to save with a checkpoint.
+
+        Returns:
+            The push scale.
+        """
         return {"push_scale": self.push_scale}
 
     def restore_curriculum(self, stored: dict[str, Any]) -> None:
         # Checkpoints from before 2026-11-18 also store "command_forward_range"; it is ignored.
+        """Restore the curriculum state saved with a checkpoint.
+
+        Args:
+            stored: What curriculum_state returned.
+        """
         if "push_scale" in stored and self.push_curriculum_active():
             self.push_scale = stored["push_scale"]

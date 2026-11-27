@@ -1,3 +1,7 @@
+"""Train an iCub walking policy with FastSAC.
+
+The training loop, metrics CSV, snapshots, best checkpoints and run metadata.
+"""
 import argparse
 import json
 import os
@@ -21,6 +25,14 @@ HISTOGRAM_BINS = 10
 
 
 def checkpoint_family(checkpoint: str | Path) -> Path:
+    """The run a checkpoint belongs to: its path without a .uN snapshot or a .best_return/.best_length suffix.
+
+    Args:
+        checkpoint: A checkpoint path.
+
+    Returns:
+        The run's main checkpoint path.
+    """
     candidate = Path(checkpoint)
     if candidate.suffix.startswith(".u") and candidate.suffix[2:].isdigit():
         candidate = candidate.with_suffix("")
@@ -30,10 +42,26 @@ def checkpoint_family(checkpoint: str | Path) -> Path:
 
 
 def checkpoint_taken(path: Path) -> bool:
+    """Whether a run already uses this checkpoint name (the checkpoint or any file next to it with its name).
+
+    Args:
+        path: A checkpoint path.
+
+    Returns:
+        True if any file in its folder starts with its name.
+    """
     return path.parent.is_dir() and any(entry.name.startswith(path.name) for entry in path.parent.iterdir())
 
 
 def get_unused_checkpoint_path(requested: str | Path) -> Path:
+    """A checkpoint name no existing run uses: the requested run's name, else name_2, name_3, and so on.
+
+    Args:
+        requested: The checkpoint asked for.
+
+    Returns:
+        A free checkpoint path.
+    """
     candidate = checkpoint_family(requested)
     if not checkpoint_taken(candidate):
         return candidate
@@ -47,14 +75,38 @@ def get_unused_checkpoint_path(requested: str | Path) -> Path:
 
 
 def metadata_path(checkpoint: str | Path) -> Path:
+    """Path of a checkpoint's run metadata file (history and why it was saved).
+
+    Args:
+        checkpoint: A checkpoint path.
+
+    Returns:
+        The .metadata.json path.
+    """
     return Path(f"{checkpoint}.metadata.json")
 
 
 def config_path(checkpoint: str | Path) -> Path:
+    """Path of a checkpoint's settings file.
+
+    Args:
+        checkpoint: A checkpoint path.
+
+    Returns:
+        The .config.json path.
+    """
     return Path(f"{checkpoint}.config.json")
 
 
 def resumed_update(checkpoint: str | Path) -> int | None:
+    """The update a checkpoint was saved at: from a .uN suffix, else from its .status file.
+
+    Args:
+        checkpoint: A checkpoint path.
+
+    Returns:
+        The update, or None if it can't be told.
+    """
     suffix = Path(checkpoint).suffix
     if suffix.startswith(".u") and suffix[2:].isdigit():
         return int(suffix[2:])
@@ -69,6 +121,14 @@ def resumed_update(checkpoint: str | Path) -> int | None:
 
 
 def load_training_history(resume_from: str | Path) -> list[dict[str, Any]]:
+    """The run history saved with a checkpoint, or with its run's main checkpoint, to continue on resume.
+
+    Args:
+        resume_from: The checkpoint being resumed.
+
+    Returns:
+        The earlier runs, oldest first; empty if none is found.
+    """
     for source in (metadata_path(resume_from), metadata_path(checkpoint_family(resume_from))):
         try:
             return list(json.loads(source.read_text()).get("runs", []))
@@ -78,6 +138,11 @@ def load_training_history(resume_from: str | Path) -> list[dict[str, Any]]:
 
 
 def code_version() -> str:
+    """The git commit the code runs from, noting uncommitted changes.
+
+    Returns:
+        The short commit hash, "<hash> plus uncommitted changes", or "unknown" outside git.
+    """
     def git(*arguments: str) -> str:
         result = subprocess.run(["git", "-C", str(REPOSITORY), *arguments], capture_output=True, text=True, check=False)
         return result.stdout.strip() if result.returncode == 0 else ""
@@ -89,6 +154,13 @@ def code_version() -> str:
 
 
 def write_run_metadata(checkpoint: Path, resume_from: Path | None, config: Config) -> None:
+    """Record this run in the checkpoint's history and save its settings next to it.
+
+    Args:
+        checkpoint: The run's checkpoint path.
+        resume_from: The checkpoint it resumes, or None for a fresh run.
+        config: The run's settings.
+    """
     run = {
         "checkpoint": str(checkpoint),
         "metrics": f"{checkpoint}.metrics.csv",
@@ -105,6 +177,11 @@ def write_run_metadata(checkpoint: Path, resume_from: Path | None, config: Confi
 
 
 def metrics_header() -> list[str]:
+    """Column names of the metrics CSV.
+
+    Returns:
+        The column names, in order.
+    """
     header = [
         "update", "wall_seconds", "episodes", "policy_loss", "value_loss", "entropy",
         "gradient_steps", "possible_gradient_steps", "explained_variance", "learning_rate", "return_mean",
@@ -126,11 +203,34 @@ def metrics_header() -> list[str]:
 
 
 def ratio(numerator: float | torch.Tensor, denominator: float) -> str:
+    """A quotient as CSV text, empty when there is nothing to divide by.
+
+    Args:
+        numerator: The sum to divide.
+        denominator: What to divide by.
+
+    Returns:
+        The quotient's repr, or "" when the denominator is not positive.
+    """
     return "" if denominator <= 0 else repr(float(numerator) / float(denominator))
 
 
 @dataclass
 class EpisodeStats:
+    """Summary of the episodes that ended during one update.
+
+    Attributes:
+        count: Number of episodes.
+        return_mean: Mean return.
+        return_per_step: Total return divided by total steps.
+        steps_mean: Mean length (steps).
+        steps_p10: 10th percentile of the length (steps).
+        steps_p50: Median length (steps).
+        steps_p90: 90th percentile of the length (steps).
+        survival_fraction: Share of episodes that lasted to the time limit.
+        seconds_mean: Mean length (s).
+        histogram: Share of episodes in each tenth of the time limit.
+    """
     count: int = 0
     return_mean: float = 0.0
     return_per_step: float = 0.0
@@ -145,6 +245,15 @@ class EpisodeStats:
 
 @dataclass
 class SnapshotWindow:
+    """Sums over the updates since the last snapshot check.
+
+    Attributes:
+        entropy_sum: Policy entropy, summed over updates.
+        updates: Updates in the window.
+        return_sum: Mean episode return, summed over updates with episodes.
+        seconds_sum: Mean episode length (s), summed over updates with episodes.
+        episode_updates: Updates in the window in which episodes ended.
+    """
     entropy_sum: float = 0.0
     updates: int = 0
     return_sum: float = 0.0
@@ -152,7 +261,19 @@ class SnapshotWindow:
     episode_updates: int = 0
 
 
-def episode_stats(steps_chunks: list[torch.Tensor], return_chunks: list[torch.Tensor], limit_steps: int, dt: float) -> EpisodeStats:
+def episode_stats(steps_chunks: list[torch.Tensor], return_chunks: list[torch.Tensor], limit_steps: int,
+                  dt: float) -> EpisodeStats:
+    """Summarize the episodes that ended during an update.
+
+    Args:
+        steps_chunks: Their lengths (steps), in chunks.
+        return_chunks: Their returns, in the same chunks.
+        limit_steps: The episode time limit (steps).
+        dt: Physics timestep (s).
+
+    Returns:
+        The summary; count 0 if no episode ended.
+    """
     if not steps_chunks:
         return EpisodeStats()
     steps = torch.cat(steps_chunks).double()
@@ -177,6 +298,15 @@ def episode_stats(steps_chunks: list[torch.Tensor], return_chunks: list[torch.Te
 
 
 def gait_columns(gait: dict[str, torch.Tensor], dt: float) -> list[str]:
+    """The gait columns of the metrics CSV, from the summed gait statistics.
+
+    Args:
+        gait: The gait sums of GAIT_FIELDS.
+        dt: Physics timestep (s).
+
+    Returns:
+        The column values as CSV text.
+    """
     g = {k: float(v) for k, v in gait.items()}
     walking = g["walking_steps"]
     standing = g["standing_steps"]
@@ -191,7 +321,15 @@ def gait_columns(gait: dict[str, torch.Tensor], dt: float) -> list[str]:
 
 
 class Trainer:
+    """Runs training: collects experience, updates the policy, logs metrics and saves checkpoints."""
     def __init__(self, config: Config, checkpoint: str | Path, resume_from: Path | None) -> None:
+        """Build the environment and the learner, resuming from a checkpoint if given.
+
+        Args:
+            config: The run's settings.
+            checkpoint: Where to write the run.
+            resume_from: The checkpoint to continue from, or None for a fresh run.
+        """
         self.config = config
         self.checkpoint = Path(checkpoint)
         self.env = Env(config, training=True)
@@ -226,17 +364,38 @@ class Trainer:
 
     @property
     def update_count(self) -> int:
+        """Updates done so far, including those before a resume.
+
+        Returns:
+            The update count.
+        """
         return self.policy.update_count
 
     def elapsed(self) -> float:
+        """Training time so far, including the time before a resume.
+
+        Returns:
+            The time (s).
+        """
         return self.resumed_seconds + time.time() - self.started
 
     def collect(self, obs: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Step the environment until rollout_steps transitions of the training robots are collected.
+
+        The training robots explore; the evaluation robots act deterministically and are not stored.
+
+        Args:
+            obs: Current observations of every robot.
+
+        Returns:
+            The training robots' transitions, and the observations to continue from.
+        """
         env = self.env
         c = self.config
         train = self.training_ids
         evaluate = self.evaluation_ids
-        chunks: dict[str, list[torch.Tensor]] = {k: [] for k in ("states", "actions", "rewards", "next_states", "terminals")}
+        chunks: dict[str, list[torch.Tensor]] = {
+            k: [] for k in ("states", "actions", "rewards", "next_states", "terminals")}
         collected = 0
         while collected < c.rollout_steps:
             actions = torch.zeros(env.num_envs, env.action_size, device=self.device)
@@ -256,6 +415,7 @@ class Trainer:
         return rollout, obs
 
     def run(self) -> None:
+        """Train until max_updates or max_training_minutes is reached, then save a final checkpoint."""
         c = self.config
         env = self.env
         obs = env.reset()
@@ -279,11 +439,13 @@ class Trainer:
             self.maybe_best(episodes)
             env.reset_metrics()
         self.save_checkpoint()
-        reason = (f"max_training_minutes={c.max_training_minutes:g}" if budget > 0 and time.time() - self.started >= budget
-                  else f"max_updates={c.max_updates}")
-        print(f"Reached {reason} at update {self.update_count} after {self.elapsed():.0f} s, stopping training", flush=True)
+        timed_out = budget > 0 and time.time() - self.started >= budget
+        reason = f"max_training_minutes={c.max_training_minutes:g}" if timed_out else f"max_updates={c.max_updates}"
+        print(f"Reached {reason} at update {self.update_count} after {self.elapsed():.0f} s, stopping training",
+              flush=True)
 
     def save_checkpoint(self) -> None:
+        """Save the latest checkpoint and its status file, unless this update is already saved."""
         if self.latest is None or self.saved_update == self.update_count:
             return
         stats, episodes = self.latest
@@ -293,7 +455,16 @@ class Trainer:
         self.saved_update = self.update_count
         self.last_save = time.time()
 
-    def append_metrics(self, path: Path, stats: LearnStats, episodes: EpisodeStats, eval_episodes: EpisodeStats) -> None:
+    def append_metrics(self, path: Path, stats: LearnStats, episodes: EpisodeStats,
+                       eval_episodes: EpisodeStats) -> None:
+        """Append this update's row to the metrics CSV, writing the header first for a new file.
+
+        Args:
+            path: The metrics CSV.
+            stats: The learner's statistics.
+            episodes: The training robots' episodes that ended.
+            eval_episodes: The evaluation robots' episodes that ended.
+        """
         c = self.config
         env = self.env
         fresh = not path.exists()
@@ -334,6 +505,13 @@ class Trainer:
                   f"{float(env.worst_reward):.3f}.", flush=True)
 
     def log(self, stats: LearnStats, episodes: EpisodeStats, eval_episodes: EpisodeStats) -> None:
+        """Print this update's summary line.
+
+        Args:
+            stats: The learner's statistics.
+            episodes: The training robots' episodes that ended.
+            eval_episodes: The evaluation robots' episodes that ended.
+        """
         env = self.env
         train = env.metrics["train"]
         reward_now = float(train.reward) / max(1.0, float(train.steps))
@@ -352,6 +530,14 @@ class Trainer:
         print(" ".join(parts), flush=True)
 
     def maybe_snapshot(self, stats: LearnStats, episodes: EpisodeStats) -> None:
+        """Every checkpoint_snapshot_interval updates, keep a .uN copy if the window improved on a best.
+
+        Kept when the window's mean entropy, return or episode length is the best so far.
+
+        Args:
+            stats: The learner's statistics.
+            episodes: The training robots' episodes that ended.
+        """
         interval = int(self.config.checkpoint_snapshot_interval)
         if interval <= 0:
             return
@@ -378,12 +564,14 @@ class Trainer:
             self.best_window_return = max(self.best_window_return, return_mean)
             self.best_window_seconds = max(self.best_window_seconds, seconds_mean)
         if not (better_entropy or better_return or better_length):
-            print(f"update {self.update_count}: no snapshot, window entropy {entropy:.3f} return {return_mean:.2f} length "
-                  f"{seconds_mean:.3f}s improved on none of the bests", flush=True)
+            print(f"update {self.update_count}: no snapshot, window entropy {entropy:.3f} return {return_mean:.2f} "
+                  f"length {seconds_mean:.3f}s improved on none of the bests", flush=True)
             return
         target = Path(f"{self.checkpoint}.u{self.update_count}")
-        improved = " ".join(n for n, b in (("entropy", better_entropy), ("return", better_return), ("length", better_length)) if b)
-        saved = {"update": self.update_count, "reason": f"snapshot every {interval} updates, kept because a window mean improved",
+        improved = " ".join(n for n, b in (("entropy", better_entropy), ("return", better_return),
+                                           ("length", better_length)) if b)
+        saved = {"update": self.update_count,
+                 "reason": f"snapshot every {interval} updates, kept because a window mean improved",
                  "window": f"updates {self.update_count - n + 1}-{self.update_count}", "improved": improved,
                  "return_mean": return_mean, "episode_seconds_mean": seconds_mean, "entropy": entropy}
         self.save_checkpoint()
@@ -391,6 +579,11 @@ class Trainer:
         print(f"update {self.update_count}: wrote {target} ({improved} improved)", flush=True)
 
     def maybe_best(self, episodes: EpisodeStats) -> None:
+        """Keep a .best_return copy when this update's mean return is the best of the run.
+
+        Args:
+            episodes: The training robots' episodes that ended.
+        """
         if episodes.count <= 0:
             return
         if episodes.return_mean > self.best_return:
@@ -398,6 +591,13 @@ class Trainer:
             self.write_best(".best_return", episodes, "highest mean return of any single update in this run")
 
     def write_best(self, suffix: str, episodes: EpisodeStats, reason: str) -> None:
+        """Copy the current checkpoint to a best copy, with why it was kept and a status file.
+
+        Args:
+            suffix: The copy's suffix, e.g. ".best_return".
+            episodes: The episodes that made it the best.
+            reason: Why it was kept, for its metadata.
+        """
         target = Path(f"{self.checkpoint}{suffix}")
         saved = {"update": self.update_count, "reason": reason, "return_mean": episodes.return_mean,
                  "episode_seconds_mean": episodes.seconds_mean, "episodes": episodes.count}
@@ -409,12 +609,27 @@ class Trainer:
 
 
 def copy_atomically(source: str | Path, target: str | Path) -> None:
+    """Copy a file to a temporary name, then rename it into place.
+
+    A crash during the copy leaves the previous target intact.
+
+    Args:
+        source: The file to copy.
+        target: Where to copy it.
+    """
     temporary = f"{target}.tmp"
     shutil.copyfile(source, temporary)
     os.replace(temporary, target)
 
 
 def copy_checkpoint(source: Path, target: Path, saved: dict[str, Any]) -> None:
+    """Copy a checkpoint with its optimizer, metadata and settings files, recording why it was kept.
+
+    Args:
+        source: The checkpoint to copy.
+        target: The copy's path.
+        saved: Why and when it was kept, stored under "saved" in the copy's metadata.
+    """
     copy_atomically(source, target)
     for suffix in (".optim", ".metadata.json", ".config.json"):
         origin = Path(f"{source}{suffix}")
@@ -427,6 +642,15 @@ def copy_checkpoint(source: Path, target: Path, saved: dict[str, Any]) -> None:
 
 
 def write_status(checkpoint: Path, update: int, episodes: EpisodeStats, stats: LearnStats, env: Env) -> None:
+    """Write the checkpoint's .status file: the update it holds and its latest statistics.
+
+    Args:
+        checkpoint: The checkpoint path.
+        update: The update the checkpoint holds.
+        episodes: That update's training episodes.
+        stats: That update's learner statistics.
+        env: The environment, for the push scale.
+    """
     Path(f"{checkpoint}.status").write_text(
         f"update={update}\nepisodes={episodes.count}\npolicy_loss={stats.policy_loss}\n"
         f"value_loss={stats.value_loss}\nentropy={stats.entropy}\n"
@@ -434,6 +658,15 @@ def write_status(checkpoint: Path, update: int, episodes: EpisodeStats, stats: L
 
 
 def copy_metrics_history(resume_from: Path, checkpoint: Path, update: int) -> None:
+    """Start the new run's metrics CSV with the resumed run's rows up to the resume point.
+
+    Rows are rewritten in the current columns; columns they lack stay empty.
+
+    Args:
+        resume_from: The checkpoint being resumed.
+        checkpoint: The new run's checkpoint path.
+        update: The update training resumes from.
+    """
     target = Path(f"{checkpoint}.metrics.csv")
     for source in (Path(f"{resume_from}.metrics.csv"), Path(f"{checkpoint_family(resume_from)}.metrics.csv")):
         if not source.exists():
@@ -458,15 +691,25 @@ def copy_metrics_history(resume_from: Path, checkpoint: Path, update: int) -> No
 
 
 def env_summary(env: Env) -> str:
+    """One line describing the run, printed when training starts.
+
+    Args:
+        env: The training environment.
+
+    Returns:
+        The summary.
+    """
     c = env.config
     r = env.robot
     return (f"WarpCub: {env.num_envs} iCubs on {env.device} ({int(env.evaluator.sum())} evaluators), "
-            f"{len(r.joint_names)} torque-controlled joints, {r.body_weight / r.gravity:.2f} kg, physics {env.dt * 1000:.1f} ms, "
+            f"{len(r.joint_names)} torque-controlled joints, {r.body_weight / r.gravity:.2f} kg, "
+            f"physics {env.dt * 1000:.1f} ms, "
             f"episodes {c.max_episode_seconds:g} s, observation {env.obs_size}, FastSAC, "
             f"reference pose root height {r.reference_pose_root_height:.4f} m")
 
 
 def main() -> None:
+    """Parse the command line and train."""
     parser = argparse.ArgumentParser(description="Train the iCub walking policy on the GPU with MuJoCo Warp.")
     parser.add_argument("--config", metavar="FILE.json",
                         help="settings file, e.g. in config/user/; missing settings keep their default "
@@ -483,7 +726,8 @@ def main() -> None:
     requested.parent.mkdir(parents=True, exist_ok=True)
     resume_from = requested if args.resume and requested.is_file() else None
     if args.resume and not requested.is_file():
-        print(f"--resume was given but there is no WarpCub checkpoint at {requested}, so this run starts from scratch.", flush=True)
+        print(f"--resume was given but there is no WarpCub checkpoint at {requested}, so this run starts from "
+              "scratch.", flush=True)
     checkpoint = get_unused_checkpoint_path(requested)
     if checkpoint != checkpoint_family(requested) or (resume_from and checkpoint != requested):
         print(f"Writing this run to {checkpoint}; {requested} already exists and is left untouched"

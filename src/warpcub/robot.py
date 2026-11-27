@@ -1,3 +1,8 @@
+"""The iCub model and the constants training needs from it.
+
+Loads the MJCF model, adds MuJoCo velocity sensors, and collects joint, body and sensor indices, limits and the
+reference pose into a Robot.
+"""
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,7 +50,16 @@ TORQUE_GROUPS = {
 
 
 def compute_forward_kinematics(model: mujoco.MjModel, data: mujoco.MjData, qpos: npt.ArrayLike) -> mujoco.MjData:
-    """Compute forward kinematics for a given pose."""
+    """Compute forward kinematics for a given pose.
+
+    Args:
+        model: The MuJoCo model.
+        data: MuJoCo data to write the pose into; afterwards it holds body positions (xpos), joint axes (xaxis), etc.
+        qpos: The pose in MuJoCo's qpos layout; its root pose is replaced by the upright pose at the origin.
+
+    Returns:
+        The same data.
+    """
     data.qpos[:] = qpos
     # Set the root link upright and at the origin
     data.qpos[0:7] = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
@@ -54,7 +68,17 @@ def compute_forward_kinematics(model: mujoco.MjModel, data: mujoco.MjData, qpos:
 
 
 def load_sensor_direction_from_xml(model: mujoco.MjModel, sensor_name: str) -> str:
-    """Direction a force-torque sensor measures (parent_to_child or child_to_parent)."""
+    """Direction a force-torque sensor measures (parent_to_child or child_to_parent).
+
+    Read from the custom text ft_<sensor_name> that the converter writes into the XML.
+
+    Args:
+        model: The MuJoCo model.
+        sensor_name: The sensor's site name, e.g. "l_leg_ft_sensor".
+
+    Returns:
+        "parent_to_child" or "child_to_parent".
+    """
     index = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_TEXT, f"ft_{sensor_name}")
     start = model.text_adr[index]
     text = bytes(model.text_data[start:start + model.text_size[index]]).rstrip(b"\0").decode()
@@ -62,6 +86,14 @@ def load_sensor_direction_from_xml(model: mujoco.MjModel, sensor_name: str) -> s
 
 
 def add_velocity_sensors(spec: mujoco.MjSpec) -> None:
+    """Add the velocity sensors whose readings training uses; the XML file is not changed.
+
+    Linear velocity for the root, posture and foot pad bodies, angular velocity for the root and posture bodies, and
+    the centre-of-mass velocity of the whole robot.
+
+    Args:
+        spec: The model specification, before it is compiled.
+    """
     for body in (ROOT_LINK, POSTURE_LINK, *FOOT_LINKS):
         spec.add_sensor(name=f"{body}_linear_velocity", type=mujoco.mjtSensor.mjSENS_FRAMELINVEL,
                         objtype=mujoco.mjtObj.mjOBJ_XBODY, objname=body)
@@ -73,16 +105,41 @@ def add_velocity_sensors(spec: mujoco.MjSpec) -> None:
 
 
 def get_sensor_indices(model: mujoco.MjModel, sensor_name: str) -> npt.NDArray[np.int64]:
+    """Positions of a sensor's readings in MuJoCo's sensordata array.
+
+    Args:
+        model: The compiled MuJoCo model.
+        sensor_name: The sensor's name.
+
+    Returns:
+        One position per number the sensor outputs.
+    """
     sensor = model.sensor(sensor_name)
     return np.asarray(model.sensor_adr[sensor.id] + np.arange(model.sensor_dim[sensor.id]))
 
 
 def get_robot_joint_names(model: mujoco.MjModel) -> list[str]:
+    """Names of the robot's joints: every hinge joint, i.e. all but the root's free joint.
+
+    Args:
+        model: The MuJoCo model.
+
+    Returns:
+        The joint names in model order.
+    """
     return [model.joint(j).name for j in range(model.njnt) if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE]
 
 
 @dataclass
 class LegJoint:
+    """One joint of a leg chain, used to flatten the feet at reset.
+
+    Attributes:
+        name: The joint's name.
+        axis: Its rotation axis in world coordinates at the zero pose (unit length).
+        lower: Its lower limit (rad).
+        upper: Its upper limit (rad).
+    """
     name: str
     axis: npt.NDArray[np.float64]
     lower: float
@@ -91,6 +148,14 @@ class LegJoint:
 
 @dataclass
 class MirrorSymmetry:
+    """How joints and force-torque sensors map onto the robot's left-right mirror image.
+
+    Attributes:
+        partners: For each joint, the index of its mirror partner (itself for joints on the middle line).
+        signs: For each joint, +1 if its partner turns the same way in the mirror image, -1 if the opposite way.
+        force_matrices: For each force-torque sensor, the 3x3 matrix that turns its partner's reading, mirrored, into
+            its own frame.
+    """
     partners: list[int]
     signs: list[float]
     force_matrices: dict[str, npt.NDArray[np.float64]]
@@ -98,6 +163,42 @@ class MirrorSymmetry:
 
 @dataclass
 class Robot:
+    """The iCub model and the constants training needs from it; the arrays are torch tensors on the device.
+
+    Attributes:
+        model: The compiled MuJoCo model, with the added velocity sensors.
+        joint_names: The joints, in model order.
+        q_indices: Position of each joint's angle in qpos.
+        q_dot_indices: Position of each joint's speed in qvel.
+        joint_torque_limits: Largest torque per joint (Nm), from the config's torque groups.
+        joint_ranges: Upper minus lower limit per joint (rad).
+        joint_speed_limits: Estimated top speed per joint (rad/s), from its torque limit, range and zero-pose inertia;
+            scales the observed joint speeds.
+        reference_positions: Joint angles of the reference pose (rad).
+        reference_pose_root_height: Root height at which the soles touch the floor in the reference pose (m).
+        gravity: Size of gravity (m/s^2).
+        body_weight: The robot's weight (N).
+        foot_pad_half_length: Half the longer side of a foot pad (m); scales the foot sensors' torque range.
+        hip_to_foot_pad_distance: Largest hip-to-foot-pad distance at the zero pose (m); scales the leg sensors'
+            torque range.
+        root_body_id: MuJoCo id of the root link.
+        posture_body_id: MuJoCo id of the posture body, the chest.
+        head_body_id: MuJoCo id of the head.
+        foot_pad_body_ids: MuJoCo ids of the four foot pads.
+        foot_pad_names: Names of the four foot pads, in FOOT_LINKS order.
+        foot_pad_sensor_site_ids: MuJoCo site ids of the foot pads' force-torque sensors.
+        force_sensor_indices: Positions of each force-torque sensor's force in sensordata, [sensors, 3].
+        torque_sensor_indices: Positions of each force-torque sensor's torque in sensordata, [sensors, 3].
+        force_torque_sensor_signs: +1 or -1 per force-torque sensor; -1 flips those that measure child-to-parent.
+        root_linear_velocity_indices: Positions of the root's linear velocity in sensordata.
+        root_angular_velocity_indices: Positions of the root's angular velocity in sensordata.
+        posture_linear_velocity_indices: Positions of the posture body's linear velocity in sensordata.
+        posture_angular_velocity_indices: Positions of the posture body's angular velocity in sensordata.
+        foot_pad_linear_velocity_indices: Positions of each foot pad's linear velocity in sensordata, [foot pads, 3].
+        com_velocity_indices: Positions of the centre-of-mass velocity in sensordata.
+        leg_joint_chains: Each leg's joints from the pelvis down.
+        mirror_symmetry: The left-right mirror maps, or None when config.mirror_symmetry is off.
+    """
     model: mujoco.MjModel
     joint_names: list[str]
     # Where each joint's angle sits in qpos and its speed in qvel
@@ -134,6 +235,16 @@ class Robot:
 
 
 def get_joint_inertias(model: mujoco.MjModel, data: mujoco.MjData, joint_ids: list[int]) -> npt.NDArray[np.float64]:
+    """Inertia each joint moves: the diagonal of MuJoCo's mass matrix, without the armature.
+
+    Args:
+        model: The MuJoCo model.
+        data: MuJoCo data holding the pose to evaluate.
+        joint_ids: MuJoCo ids of the joints.
+
+    Returns:
+        One inertia per joint (kg m^2).
+    """
     mujoco.mj_forward(model, data)
     mass_matrix = np.zeros((model.nv, model.nv))
     mujoco.mj_fullM(model, data, mass_matrix)
@@ -144,6 +255,20 @@ def get_joint_inertias(model: mujoco.MjModel, data: mujoco.MjData, joint_ids: li
 
 def calculate_symmetrical_data(model: mujoco.MjModel, data: mujoco.MjData, joint_names: list[str],
                                sensors: list[str]) -> MirrorSymmetry:
+    """Work out how joints and force-torque sensors map onto the left-right mirror image.
+
+    Partners are found by swapping the "l_"/"r_" prefix; each sign compares a joint's mirrored axis with its partner's
+    axis at the pose held in data.
+
+    Args:
+        model: The MuJoCo model.
+        data: MuJoCo data holding the zero pose.
+        joint_names: The robot's joint names.
+        sensors: The force-torque sensors' site names.
+
+    Returns:
+        The mirror maps.
+    """
     def partner(name: str) -> str:
         swapped = {"l_": "r_", "r_": "l_"}.get(name[:2])
         return swapped + name[2:] if swapped else name
@@ -165,6 +290,14 @@ def calculate_symmetrical_data(model: mujoco.MjModel, data: mujoco.MjData, joint
 
 
 def initialize(config: Config) -> Robot:
+    """Load the iCub model and collect everything training needs from it.
+
+    Args:
+        config: The settings; uses physics_timestep, the torque limits, device and mirror_symmetry.
+
+    Returns:
+        The robot, with its arrays on config.device.
+    """
     spec = mujoco.MjSpec.from_file(str(MODELS / "icub_training.xml"))
     add_velocity_sensors(spec)
     model = spec.compile()
@@ -194,8 +327,8 @@ def initialize(config: Config) -> Robot:
             joints.append(LegJoint(name, data.xaxis[j].copy(), float(joint_lower), float(joint_upper)))
         leg_joint_chains.append(joints)
     # Sensors that measure the child-to-parent force; their readings are sign-flipped
-    force_torque_sensor_signs = [
-        -1.0 if load_sensor_direction_from_xml(model, name) == "child_to_parent" else 1.0 for name in FORCE_TORQUE_SENSORS]
+    force_torque_sensor_signs = [-1.0 if load_sensor_direction_from_xml(model, name) == "child_to_parent" else 1.0
+                                 for name in FORCE_TORQUE_SENSORS]
     gravity = float(np.linalg.norm(model.opt.gravity))
 
     def as_float32(values: Any) -> torch.Tensor:

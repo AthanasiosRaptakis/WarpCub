@@ -30,10 +30,23 @@ from warpcub.config import Config
 
 MIN_LOG_STD = -5.0
 OBSERVATION_CLIP = 10.0
+TransitionBatch = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 ACTIVATIONS = {"silu": nn.SiLU, "tanh": nn.Tanh}
 
 
 def trunk(input_size: int, hidden: list[int], activation: str) -> nn.Sequential:
+    """Build the hidden layers shared by the actor and critic networks.
+
+    Each hidden layer is Linear, LayerNorm and the activation.
+
+    Args:
+        input_size: Size of the network's input.
+        hidden: Width of each hidden layer.
+        activation: "silu" or "tanh".
+
+    Returns:
+        The layers, as one module.
+    """
     layers = []
     width = input_size
     for size in hidden:
@@ -43,36 +56,83 @@ def trunk(input_size: int, hidden: list[int], activation: str) -> nn.Sequential:
 
 
 class Actor(nn.Module):
+    """The policy network: a mean and a raw log standard deviation per action."""
     def __init__(self, state_size: int, action_size: int, hidden: list[int], activation: str) -> None:
+        """Build the network.
+
+        Args:
+            state_size: Size of the (normalized) observation.
+            action_size: Number of actions.
+            hidden: Width of each hidden layer.
+            activation: "silu" or "tanh".
+        """
         super().__init__()
         self.trunk = trunk(state_size, hidden, activation)
         self.mean = nn.Linear(hidden[-1], action_size)
         self.log_std = nn.Linear(hidden[-1], action_size)
 
     def forward(self, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate the policy.
+
+        Args:
+            state: Normalized observations, [batch, state_size].
+
+        Returns:
+            The action means and the raw log standard deviations squashed to [-1, 1] (mapped by mean_and_log_std).
+        """
         features: torch.Tensor = self.trunk(state)
         return self.mean(features), torch.tanh(self.log_std(features))
 
 
 class Critic(nn.Module):
+    """A distributional critic: logits over the fixed return atoms for an observation and action."""
     def __init__(self, input_size: int, atoms: int, hidden: list[int], activation: str) -> None:
+        """Build the network.
+
+        Args:
+            input_size: Size of the observation plus the action.
+            atoms: Number of return atoms.
+            hidden: Width of each hidden layer.
+            activation: "silu" or "tanh".
+        """
         super().__init__()
         self.trunk = trunk(input_size, hidden, activation)
         self.head = nn.Linear(hidden[-1], atoms)
 
     def forward(self, state: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        """Evaluate the critic.
+
+        Args:
+            state: Normalized observations, [batch, state_size].
+            action: Actions, [batch, action_size].
+
+        Returns:
+            Logits over the return atoms, [batch, atoms].
+        """
         logits: torch.Tensor = self.head(self.trunk(torch.cat((state, action), -1)))
         return logits
 
 
 class RunningNormalizer:
+    """Running mean and variance of the observations, kept in float64, used to normalize them."""
     def __init__(self, size: int, device: torch.device | str) -> None:
+        """Start from mean 0 and variance 1.
+
+        Args:
+            size: Size of an observation.
+            device: Where to keep the statistics.
+        """
         self.mean = torch.zeros(size, dtype=torch.float64, device=device)
         self.var = torch.ones(size, dtype=torch.float64, device=device)
         self.count: float = 1e-4
         self.refresh()
 
     def update(self, batch: torch.Tensor) -> None:
+        """Merge a batch of observations into the running statistics.
+
+        Args:
+            batch: Observations, [batch, size].
+        """
         batch = batch.double()
         count = batch.shape[0]
         batch_mean = batch.mean(0)
@@ -87,16 +147,35 @@ class RunningNormalizer:
         self.refresh()
 
     def refresh(self) -> None:
+        """Recompute the float32 copies used by normalize after the statistics changed."""
         self.mean32 = self.mean.float()
         self.scale32 = (1.0 / torch.sqrt(self.var + 1e-8)).float()
 
     def normalize(self, batch: torch.Tensor) -> torch.Tensor:
+        """Normalize observations with the running statistics, clipped to +-OBSERVATION_CLIP.
+
+        Args:
+            batch: Observations, [batch, size].
+
+        Returns:
+            The normalized observations, float32.
+        """
         return ((batch.float() - self.mean32) * self.scale32).clamp(-OBSERVATION_CLIP, OBSERVATION_CLIP)
 
     def state_dict(self) -> dict[str, Any]:
+        """The statistics, for saving.
+
+        Returns:
+            The mean, variance and sample count.
+        """
         return {"mean": self.mean, "var": self.var, "count": self.count}
 
     def load_state_dict(self, stored: dict[str, Any]) -> None:
+        """Restore saved statistics.
+
+        Args:
+            stored: What state_dict returned.
+        """
         self.mean = stored["mean"].to(self.mean.device)
         self.var = stored["var"].to(self.var.device)
         self.count = float(stored["count"])
@@ -105,6 +184,20 @@ class RunningNormalizer:
 
 def colored_noise(count: int, action_size: int, length: int, color: float, device: torch.device | str,
                   generator: torch.Generator | None = None, chunk: int = 512) -> torch.Tensor:
+    """Generate colored noise sequences: 1/f^color noise, normalized to unit standard deviation.
+
+    Args:
+        count: Number of sequences (robots).
+        action_size: Number of independent channels per sequence.
+        length: Steps per sequence.
+        color: The exponent: 0 is white noise, 1 pink, 2 red.
+        device: Where to generate it.
+        generator: Random number generator, or None for torch's global one.
+        chunk: Sequences generated per FFT batch, to limit memory.
+
+    Returns:
+        The noise, [count, length, action_size].
+    """
     bins = length // 2 + 1
     frequency = torch.arange(bins, dtype=torch.float32, device=device) / length
     frequency[0] = frequency[1] if bins > 1 else 1.0
@@ -121,8 +214,19 @@ def colored_noise(count: int, action_size: int, length: int, color: float, devic
 
 
 class NoiseStreams:
+    """One colored-noise sequence per robot, read one step at a time and regenerated when used up."""
     def __init__(self, count: int, action_size: int, length: int, color: float, device: torch.device | str,
                  generator: torch.Generator | None) -> None:
+        """Generate the first sequences.
+
+        Args:
+            count: Number of robots.
+            action_size: Number of actions.
+            length: Steps per sequence (at least 2).
+            color: The noise exponent (see colored_noise).
+            device: Where to keep the sequences.
+            generator: Random number generator, or None for torch's global one.
+        """
         self.count = count
         self.action_size = action_size
         self.length = max(2, int(length))
@@ -133,6 +237,14 @@ class NoiseStreams:
         self.cursor = torch.zeros(count, dtype=torch.long, device=device)
 
     def next(self, ids: torch.Tensor) -> torch.Tensor:
+        """The next noise step of the given robots.
+
+        Args:
+            ids: Robot indices.
+
+        Returns:
+            One noise row per robot, [len(ids), action_size].
+        """
         exhausted = ids[self.cursor[ids] >= self.length]
         if exhausted.numel() > 0:
             self.sequences[exhausted] = colored_noise(
@@ -145,6 +257,18 @@ class NoiseStreams:
 
 @dataclass
 class LearnStats:
+    """What one call of FastSac.learn reports for the training log.
+
+    Attributes:
+        learning_rate: The optimizers' learning rate.
+        possible_gradient_steps: Gradient steps per update in the settings.
+        temperature: The entropy temperature alpha.
+        gradient_steps: Gradient steps actually taken (0 while the replay buffer is still filling).
+        policy_loss: Mean actor loss.
+        value_loss: Mean critic loss.
+        entropy: Mean policy entropy estimate.
+        explained_variance: How well the critics predict their targets on the last batch (1 is perfect).
+    """
     learning_rate: float
     possible_gradient_steps: int
     temperature: float
@@ -156,14 +280,38 @@ class LearnStats:
 
 
 def save_atomically(data: dict[str, Any], path: str) -> None:
+    """Save with torch.save to a temporary file, then rename it into place.
+
+    A crash during the write leaves the previous file intact.
+
+    Args:
+        data: What to save.
+        path: The target file.
+    """
     temporary = f"{path}.tmp"
     torch.save(data, temporary)
     os.replace(temporary, path)
 
 
 class FastSac:
+    """The FastSAC learner: actor, two critics with target copies, entropy temperature and replay buffer."""
     def __init__(self, state_size: int, action_size: int, config: Config, device: torch.device | str, num_envs: int,
-                 mirror: tuple[torch.Tensor, torch.Tensor] | None = None, generator: torch.Generator | None = None) -> None:
+                 mirror: tuple[torch.Tensor, torch.Tensor] | None = None,
+                 generator: torch.Generator | None = None) -> None:
+        """Build the networks and optimizers from the settings.
+
+        The replay buffer is created on the first store(), so playback and tests don't allocate it.
+
+        Args:
+            state_size: Size of an observation.
+            action_size: Number of actions.
+            config: The settings; uses the sac_* settings, activation, gamma and the noise settings.
+            device: Where to train.
+            num_envs: Number of robots, for the per-robot noise streams.
+            mirror: The (transposed) observation and action mirror matrices, or None to store transitions only as
+                recorded.
+            generator: Random number generator for exploration and batch sampling.
+        """
         self.state_size = state_size
         self.action_size = action_size
         self.device = device
@@ -187,14 +335,16 @@ class FastSac:
         def make_critic() -> Critic:
             return Critic(state_size + action_size, self.atoms, self.critic_hidden, self.activation).to(device)
 
-        self.critic1, self.critic2, self.target1, self.target2 = make_critic(), make_critic(), make_critic(), make_critic()
+        self.critic1, self.critic2 = make_critic(), make_critic()
+        self.target1, self.target2 = make_critic(), make_critic()
         self.target1.load_state_dict(self.critic1.state_dict())
         self.target2.load_state_dict(self.critic2.state_dict())
         self.critic_parameters: list[torch.Tensor] = [*self.critic1.parameters(), *self.critic2.parameters()]
         self.target_parameters: list[torch.Tensor] = [*self.target1.parameters(), *self.target2.parameters()]
         for parameter in self.target_parameters:
             parameter.requires_grad_(False)
-        self.log_alpha = torch.full((1,), math.log(float(config.sac_initial_temperature)), device=device, requires_grad=True)
+        self.log_alpha = torch.full((1,), math.log(float(config.sac_initial_temperature)), device=device,
+                                    requires_grad=True)
         self.support = torch.linspace(self.value_min, self.value_max, self.atoms, device=device)
         betas = (0.9, 0.95)
         decay = float(config.sac_weight_decay)
@@ -219,15 +369,32 @@ class FastSac:
         self.filled = 0
         self.update_count = 0
         self.trained_seconds = 0.0
-        self.noise = NoiseStreams(num_envs, action_size, config.noise_sequence_length, self.noise_color, device, generator) \
-            if self.noise_color > 0 else None
+        self.noise = (NoiseStreams(num_envs, action_size, config.noise_sequence_length, self.noise_color, device,
+                                   generator) if self.noise_color > 0 else None)
 
     def mean_and_log_std(self, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The policy's action means and log standard deviations.
+
+        Args:
+            states: Normalized observations.
+
+        Returns:
+            The means, and the log standard deviations mapped into [MIN_LOG_STD, log(sac_max_std)].
+        """
         mean, raw = self.actor(states)
         max_log_std = math.log(self.max_std)
         return mean, MIN_LOG_STD + 0.5 * (max_log_std - MIN_LOG_STD) * (raw + 1.0)
 
     def sample(self, states: torch.Tensor, ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sample tanh-squashed actions and their log probabilities.
+
+        Args:
+            states: Normalized observations.
+            ids: Robot indices for colored noise while exploring, or None for fresh white noise (learning).
+
+        Returns:
+            The actions in [-1, 1] and their log probabilities.
+        """
         mean, log_std = self.mean_and_log_std(states)
         mean, log_std = mean.float(), log_std.float()
         if ids is not None and self.noise is not None:
@@ -241,18 +408,53 @@ class FastSac:
 
     @torch.no_grad()
     def explore(self, states: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """Exploration actions for collecting experience.
+
+        Args:
+            states: Raw observations of the training robots.
+            ids: Their robot indices, for their noise streams.
+
+        Returns:
+            The actions in [-1, 1].
+        """
         return self.sample(self.normalizer.normalize(states), ids)[0]
 
     @torch.no_grad()
     def act_deterministic(self, states: torch.Tensor) -> torch.Tensor:
+        """The policy's mean actions, without noise (evaluation, playback, tests).
+
+        Args:
+            states: Raw observations.
+
+        Returns:
+            The actions in [-1, 1].
+        """
         return torch.tanh(self.mean_and_log_std(self.normalizer.normalize(states))[0])
 
     def expected_value(self, logits: torch.Tensor) -> torch.Tensor:
+        """The expected return of distributional critic outputs.
+
+        Args:
+            logits: Logits over the return atoms.
+
+        Returns:
+            The expected returns.
+        """
         return (torch.softmax(logits, -1) * self.support).sum(-1)
 
     def project(self, target_support: torch.Tensor, probabilities: torch.Tensor) -> torch.Tensor:
+        """Project a return distribution on shifted atoms back onto the fixed atoms (C51).
+
+        Args:
+            target_support: The shifted atom positions, [batch, atoms].
+            probabilities: Their probabilities, [batch, atoms].
+
+        Returns:
+            The probabilities on the fixed atoms, [batch, atoms].
+        """
         delta = (self.value_max - self.value_min) / (self.atoms - 1)
-        position = ((target_support.clamp(self.value_min, self.value_max) - self.value_min) / delta).clamp(0.0, self.atoms - 1)
+        clamped = target_support.clamp(self.value_min, self.value_max)
+        position = ((clamped - self.value_min) / delta).clamp(0.0, self.atoms - 1)
         lower = position.floor()
         upper = position.ceil()
         lower_weight = upper - position + (upper == lower).float()
@@ -262,7 +464,17 @@ class FastSac:
         projected.scatter_add_(-1, upper.long(), probabilities * upper_weight)
         return projected
 
-    def store(self, states: torch.Tensor, actions: torch.Tensor, rewards: torch.Tensor, next_states: torch.Tensor, terminals: torch.Tensor) -> None:
+    def store(self, states: torch.Tensor, actions: torch.Tensor, rewards: torch.Tensor, next_states: torch.Tensor,
+              terminals: torch.Tensor) -> None:
+        """Add transitions to the replay buffer, mirrored copies too, and update the normalizer.
+
+        Args:
+            states: Observations before each action.
+            actions: The actions taken.
+            rewards: The rewards received.
+            next_states: Observations after each action.
+            terminals: 1 where the robot fell (no bootstrapping), else 0.
+        """
         if states.shape[0] == 0:
             return
         if self.mirror_state is not None and self.mirror_action is not None:
@@ -280,7 +492,8 @@ class FastSac:
                 "rewards": torch.zeros(self.buffer_size, device=self.device, dtype=torch.float32),
                 "terminals": torch.zeros(self.buffer_size, device=self.device, dtype=torch.float32),
             }
-        rows = {"states": states, "next_states": next_states, "actions": actions, "rewards": rewards, "terminals": terminals}
+        rows = {"states": states, "next_states": next_states, "actions": actions, "rewards": rewards,
+                "terminals": terminals}
         count = states.shape[0]
         written = 0
         while written < count:
@@ -292,9 +505,25 @@ class FastSac:
         self.filled = min(self.buffer_size, self.filled + count)
 
     def autocast(self) -> torch.autocast:
+        """The bf16 autocast context used for the networks.
+
+        Returns:
+            The context, enabled by sac_amp.
+        """
         return torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.amp)
 
-    def target_distribution(self, rewards: torch.Tensor, next_states: torch.Tensor, terminals: torch.Tensor) -> torch.Tensor:
+    def target_distribution(self, rewards: torch.Tensor, next_states: torch.Tensor,
+                            terminals: torch.Tensor) -> torch.Tensor:
+        """The critics' target distribution: reward plus the discounted soft value of the next state.
+
+        Args:
+            rewards: Rewards.
+            next_states: Normalized next observations.
+            terminals: 1 where the episode ended in a fall.
+
+        Returns:
+            The target probabilities on the fixed atoms.
+        """
         with torch.no_grad():
             with self.autocast():
                 next_actions, next_log_probs = self.sample(next_states)
@@ -306,7 +535,20 @@ class FastSac:
                 (self.support.unsqueeze(0) - alpha * next_log_probs.float().unsqueeze(-1))
             return self.project(target_support, probabilities)
 
-    def critic_step(self, states: torch.Tensor, actions: torch.Tensor, rewards: torch.Tensor, next_states: torch.Tensor, terminals: torch.Tensor) -> torch.Tensor:
+    def critic_step(self, states: torch.Tensor, actions: torch.Tensor, rewards: torch.Tensor, next_states: torch.Tensor,
+                    terminals: torch.Tensor) -> torch.Tensor:
+        """One gradient step of both critics towards the target distribution.
+
+        Args:
+            states: Normalized observations.
+            actions: Actions taken.
+            rewards: Rewards.
+            next_states: Normalized next observations.
+            terminals: 1 where the episode ended in a fall.
+
+        Returns:
+            The summed cross-entropy loss of both critics.
+        """
         target = self.target_distribution(rewards, next_states, terminals)
         with self.autocast():
             logits1 = self.critic1(states, actions)
@@ -319,11 +561,29 @@ class FastSac:
         return loss.detach()
 
     def frozen(self, critic: Critic, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        """Evaluate a critic without its parameters receiving gradients.
+
+        Args:
+            critic: The critic.
+            states: Normalized observations.
+            actions: Actions (gradients flow back through them).
+
+        Returns:
+            The critic's logits.
+        """
         parameters = {name: p.detach() for name, p in critic.named_parameters()}
         logits: torch.Tensor = torch.func.functional_call(critic, parameters, (states, actions))
         return logits
 
     def actor_step(self, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """One gradient step of the actor and of the entropy temperature.
+
+        Args:
+            states: Normalized observations.
+
+        Returns:
+            The actor loss and the mean log probability of the sampled actions.
+        """
         with self.autocast():
             new_actions, log_probs = self.sample(states)
             logits1 = self.frozen(self.critic1, states, new_actions)
@@ -341,10 +601,19 @@ class FastSac:
         return actor_loss.detach(), log_probs.detach().mean()
 
     def soft_update(self) -> None:
+        """Move the target critics a fraction sac_tau towards the critics."""
         with torch.no_grad():
             torch._foreach_lerp_(self.target_parameters, self.critic_parameters, self.tau)
 
-    def batch(self, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def batch(self, indices: torch.Tensor) -> TransitionBatch:
+        """Read transitions from the replay buffer, with normalized observations.
+
+        Args:
+            indices: Buffer rows.
+
+        Returns:
+            The states, actions, rewards, next states and terminals.
+        """
         buffer = self.buffer
         assert buffer is not None, "batch() before the first store()"
         return (self.normalizer.normalize(buffer["states"][indices]), buffer["actions"][indices],
@@ -352,7 +621,16 @@ class FastSac:
                 buffer["terminals"][indices])
 
     def learn(self, rollout: dict[str, torch.Tensor]) -> LearnStats:
-        self.store(rollout["states"], rollout["actions"], rollout["rewards"], rollout["next_states"], rollout["terminals"])
+        """Store a rollout and run sac_gradient_steps gradient steps on random batches.
+
+        Args:
+            rollout: The collected transitions: states, actions, rewards, next_states and terminals.
+
+        Returns:
+            The update's statistics.
+        """
+        self.store(rollout["states"], rollout["actions"], rollout["rewards"], rollout["next_states"],
+                   rollout["terminals"])
         self.update_count += 1
         if self.filled < self.batch_size or self.gradient_steps <= 0:
             return LearnStats(self.learning_rate, self.gradient_steps, self.log_alpha.detach().exp().item())
@@ -360,7 +638,8 @@ class FastSac:
         actor_sum = torch.zeros((), device=self.device)
         entropy_sum = torch.zeros((), device=self.device)
         actor_steps = 0
-        indices = torch.randint(self.filled, (self.gradient_steps, self.batch_size), device=self.device, generator=self.generator)
+        indices = torch.randint(self.filled, (self.gradient_steps, self.batch_size), device=self.device,
+                                generator=self.generator)
         for step in range(self.gradient_steps):
             states, actions, rewards, next_states, terminals = self.batch(indices[step])
             critic_sum += 0.5 * self.critic_step_fn(states, actions, rewards, next_states, terminals)
@@ -385,14 +664,26 @@ class FastSac:
             entropy=float(entropy_sum) / max(1, actor_steps), explained_variance=float(explained))
 
     def architecture(self) -> dict[str, Any]:
+        """The network settings a checkpoint must match.
+
+        Returns:
+            The atoms, layer sizes, activation and return range.
+        """
         return {"atoms": self.atoms, "actor_hidden": self.actor_hidden, "critic_hidden": self.critic_hidden,
                 "activation": self.activation, "value_min": self.value_min, "value_max": self.value_max}
 
     def save(self, path: str, extra: dict[str, Any]) -> None:
+        """Save the networks, temperature and normalizer, and the optimizer state to path.optim.
+
+        Args:
+            path: The checkpoint file.
+            extra: Additional state to store, e.g. the curriculum.
+        """
         save_atomically({
             "algorithm": "fast_sac", "architecture": self.architecture(),
             "state_size": self.state_size, "action_size": self.action_size,
-            "actor": self.actor.state_dict(), "critic1": self.critic1.state_dict(), "critic2": self.critic2.state_dict(),
+            "actor": self.actor.state_dict(),
+            "critic1": self.critic1.state_dict(), "critic2": self.critic2.state_dict(),
             "target1": self.target1.state_dict(), "target2": self.target2.state_dict(),
             "log_alpha": self.log_alpha.detach(), "normalizer": self.normalizer.state_dict(),
             "update_count": self.update_count, "trained_seconds": self.trained_seconds, "extra": extra,
@@ -403,13 +694,25 @@ class FastSac:
         }, f"{path}.optim")
 
     def load(self, path: str, optimizers: bool = True) -> dict[str, Any]:
+        """Load a checkpoint written by save.
+
+        Args:
+            path: The checkpoint file.
+            optimizers: Also load the optimizer state from path.optim, if it exists.
+
+        Returns:
+            The extra state saved with it.
+
+        Raises:
+            RuntimeError: If the file is not a FastSAC checkpoint or its networks differ from this learner's.
+        """
         stored = torch.load(path, map_location=self.device, weights_only=False)
         if stored.get("algorithm") != "fast_sac":
             raise RuntimeError(f"{path} is not a FastSAC checkpoint")
         if stored["architecture"] != self.architecture():
             raise RuntimeError(
-                f"checkpoint {path} was trained with other FastSAC networks {stored['architecture']} than this run builds "
-                f"{self.architecture()}")
+                f"checkpoint {path} was trained with other FastSAC networks {stored['architecture']} "
+                f"than this run builds {self.architecture()}")
         self.actor.load_state_dict(stored["actor"])
         self.critic1.load_state_dict(stored["critic1"])
         self.critic2.load_state_dict(stored["critic2"])
