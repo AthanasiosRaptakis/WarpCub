@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "warpcub"
+version = "0.1.0"
+description = "iCub walking policies trained on the GPU with MuJoCo Warp and PyTorch, ported from ROS_example"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.11",
+    "mujoco>=4.0.1",
+    "mujoco-warp>=4.0.1",
+    "warp-lang>=1.19",
+    "numpy",
+    "matplotlib",
+    "imageio-ffmpeg",
+]
+
+[project.optional-dependencies]
+dev = ["ruff", "mypy"]
+
+[project.scripts]
+warpcub-train = "warpcub.train:main"
+warpcub-play = "warpcub.play:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+warpcub = ["models/iCub/*.xml", "models/iCub/meshes/*.stl"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["src/warpcub/test_*.py"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "C4", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/warpcub"]
+exclude = ['^src/warpcub/test_.*\.py$']
+
+[[tool.mypy.overrides]]
+module = ["mujoco", "mujoco.*", "mujoco_warp", "mujoco_warp.*", "warp", "warp.*", "imageio_ffmpeg"]
+ignore_missing_imports = true
