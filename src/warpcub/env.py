@@ -1,6 +1,6 @@
 import math
 from collections import deque
-from types import SimpleNamespace
+from dataclasses import dataclass, field, fields
 
 import torch
 
@@ -26,6 +26,83 @@ GAIT_FIELDS = [
     "turn_response", "expected_turn_squares", "heading_steps", "heading_error", "standing_steps",
     "standing_double_support_steps", "standing_touchdowns", "standing_leg_joint_speed",
 ]
+
+
+@dataclass
+class RobotState:
+    posture_pos: torch.Tensor
+    posture_quat: torch.Tensor
+    posture_lin: torch.Tensor
+    posture_ang: torch.Tensor
+    root_pos: torch.Tensor
+    root_quat: torch.Tensor
+    root_lin: torch.Tensor
+    root_ang: torch.Tensor
+    head: torch.Tensor
+    com: torch.Tensor
+    com_vel: torch.Tensor
+    foot_pos: torch.Tensor
+    foot_vel: torch.Tensor
+    foot_sensor_pos: torch.Tensor
+    foot_sensor_rot: torch.Tensor
+    q: torch.Tensor
+    qd: torch.Tensor
+    wrench: torch.Tensor
+    contact_force: torch.Tensor
+    has_support: torch.Tensor
+    support_centroid: torch.Tensor
+    support_extent: torch.Tensor
+
+    def clone(self):
+        return RobotState(**{f.name: getattr(self, f.name).clone() for f in fields(self)})
+
+
+@dataclass
+class StepResult:
+    obs: torch.Tensor
+    next_obs: torch.Tensor
+    stepped: RobotState
+    reward: torch.Tensor
+    fallen: torch.Tensor
+    done: torch.Tensor
+
+
+@dataclass
+class GaitContacts:
+    desired: torch.Tensor
+    segment: torch.Tensor
+    walking: torch.Tensor
+    left_contact: torch.Tensor
+    right_contact: torch.Tensor
+    actual: torch.Tensor
+
+
+@dataclass
+class RewardDiagnostics:
+    walking: torch.Tensor
+    leg_joint_speed: torch.Tensor
+    forward_speed: torch.Tensor
+    forward_command: torch.Tensor
+    linear_error: torch.Tensor
+    yaw_error: torch.Tensor
+    linear_score: torch.Tensor
+    yaw_rate: torch.Tensor
+    yaw_command: torch.Tensor
+    touchdowns: torch.Tensor
+    touchdown_air_time: torch.Tensor
+    double_support: torch.Tensor
+    single_support: torch.Tensor
+    swing_clearance: torch.Tensor
+
+
+@dataclass
+class GroupMetrics:
+    terms: dict[str, torch.Tensor]
+    gait: dict[str, torch.Tensor]
+    steps: torch.Tensor
+    reward: torch.Tensor
+    finished_steps: list[torch.Tensor] = field(default_factory=list)
+    finished_returns: list[torch.Tensor] = field(default_factory=list)
 
 
 MIRROR_SIGNS_BEFORE_SENSORS = {
@@ -332,45 +409,47 @@ class Env:
     def observe_robot_state(self):
         p = self.physics
         r = self.robot
-        state = SimpleNamespace()
-        state.posture_pos = p.xpos[:, r.posture_body_id]
-        state.posture_quat = p.xquat[:, r.posture_body_id]
-        state.posture_lin = p.sensordata[:, r.posture_linear_velocity_indices]
-        state.posture_ang = p.sensordata[:, r.posture_angular_velocity_indices]
-        state.root_pos = p.xpos[:, r.root_body_id]
-        state.root_quat = p.xquat[:, r.root_body_id]
-        state.root_lin = p.sensordata[:, r.root_linear_velocity_indices]
-        state.root_ang = p.sensordata[:, r.root_angular_velocity_indices]
-        state.head = p.xpos[:, r.head_body_id]
-        state.com = p.subtree_com[:, r.root_body_id]
-        state.com_vel = p.sensordata[:, r.com_velocity_indices]
-        feet = r.foot_pad_body_ids
-        state.foot_pos = p.xpos[:, feet]
-        state.foot_vel = p.sensordata[:, r.foot_pad_linear_velocity_indices]
-        state.foot_sensor_pos = p.site_xpos[:, r.foot_pad_sensor_site_ids]
-        state.foot_sensor_rot = p.site_xmat[:, r.foot_pad_sensor_site_ids]
-        state.q = p.get_joint_positions()
-        state.qd = p.get_joint_velocities()
-        state.wrench = self.wrench
-        state.contact_force = self.contact_force
-        state.has_support, state.support_centroid, state.support_extent = self.support(
-            state, self.config.contact_force_threshold)
-        return state
+        foot_pos = p.xpos[:, r.foot_pad_body_ids]
+        has_support, support_centroid, support_extent = self.support(
+            self.wrench, foot_pos, self.config.contact_force_threshold)
+        return RobotState(
+            posture_pos=p.xpos[:, r.posture_body_id],
+            posture_quat=p.xquat[:, r.posture_body_id],
+            posture_lin=p.sensordata[:, r.posture_linear_velocity_indices],
+            posture_ang=p.sensordata[:, r.posture_angular_velocity_indices],
+            root_pos=p.xpos[:, r.root_body_id],
+            root_quat=p.xquat[:, r.root_body_id],
+            root_lin=p.sensordata[:, r.root_linear_velocity_indices],
+            root_ang=p.sensordata[:, r.root_angular_velocity_indices],
+            head=p.xpos[:, r.head_body_id],
+            com=p.subtree_com[:, r.root_body_id],
+            com_vel=p.sensordata[:, r.com_velocity_indices],
+            foot_pos=foot_pos,
+            foot_vel=p.sensordata[:, r.foot_pad_linear_velocity_indices],
+            foot_sensor_pos=p.site_xpos[:, r.foot_pad_sensor_site_ids],
+            foot_sensor_rot=p.site_xmat[:, r.foot_pad_sensor_site_ids],
+            q=p.get_joint_positions(),
+            qd=p.get_joint_velocities(),
+            wrench=self.wrench,
+            contact_force=self.contact_force,
+            has_support=has_support,
+            support_centroid=support_centroid,
+            support_extent=support_extent)
 
     def fallen(self, state):
         c = self.config
         return (state.posture_pos[:, 2] < c.fall_height_threshold) | (rot.tilt_of(state.posture_quat) > c.fall_tilt_threshold_rad)
 
-    def support(self, state, threshold):
+    def support(self, wrench, foot_pos, threshold):
         """What the robot stands on, from the foot-pad force sensors: whether any pad is loaded, the load-weighted
         centre of the loaded pads, and the distance to the farthest one."""
-        loads = state.wrench[:, self.pad_sensor, 2].abs()
+        loads = wrench[:, self.pad_sensor, 2].abs()
         loaded = loads > threshold
         weights = torch.where(loaded, loads, torch.zeros_like(loads))
         total = weights.sum(1)
         has = total > 0
-        centroid = (weights.unsqueeze(-1) * state.foot_pos).sum(1) / torch.clamp(total, min=1e-9).unsqueeze(-1)
-        distance = torch.linalg.norm(state.foot_pos[..., :2] - centroid.unsqueeze(1)[..., :2], dim=-1)
+        centroid = (weights.unsqueeze(-1) * foot_pos).sum(1) / torch.clamp(total, min=1e-9).unsqueeze(-1)
+        distance = torch.linalg.norm(foot_pos[..., :2] - centroid.unsqueeze(1)[..., :2], dim=-1)
         extent = torch.where(loaded, distance, torch.zeros_like(distance)).max(1).values
         return has, centroid, extent
 
@@ -501,7 +580,7 @@ class Env:
                  **swing_terms, **self.compute_capture_point_terms(state)}
         t = {key: terms[key] * self.reward_scale for key in TERMS}
         total = sum(t[key] if key in POSITIVE_TERMS else -t[key] for key in TERMS)
-        diagnostics = SimpleNamespace(walking=~self.standing, leg_joint_speed=leg_speed,
+        diagnostics = RewardDiagnostics(walking=~self.standing, leg_joint_speed=leg_speed,
                                       **tracking_diagnostics, **gait_diagnostics, **swing_diagnostics)
         return total, t, diagnostics
 
@@ -619,7 +698,7 @@ class Env:
             "feet_contact_number": c.feet_contact_number_weight * contact_number,
             "contact": c.contact_force_weight * contact_excess,
         }
-        gait = SimpleNamespace(desired=desired, segment=segment, walking=walking, left_contact=left_contact,
+        gait = GaitContacts(desired=desired, segment=segment, walking=walking, left_contact=left_contact,
                                right_contact=right_contact, actual=actual)
         diagnostics = dict(touchdowns=touchdowns, touchdown_air_time=touchdown_air, double_support=actual == (LEFT | RIGHT))
         return terms, gait, diagnostics
@@ -673,8 +752,8 @@ class Env:
     def reset_metrics(self):
         zeros = lambda: torch.zeros((), device=self.device, dtype=torch.float64)
         self.metrics = {
-            group: {"terms": {k: zeros() for k in TERMS}, "steps": zeros(), "gait": {k: zeros() for k in GAIT_FIELDS},
-                    "reward": zeros(), "finished_steps": [], "finished_returns": []}
+            group: GroupMetrics(terms={k: zeros() for k in TERMS}, gait={k: zeros() for k in GAIT_FIELDS},
+                                steps=zeros(), reward=zeros())
             for group in ("train", "eval")}
         self.negative_steps = zeros()
         self.worst_reward = zeros()
@@ -689,10 +768,10 @@ class Env:
             m = self.metrics[group]
             mf = mask.double()
             for key, value in terms.items():
-                m["terms"][key] += (value.double() * mf).sum()
-            m["steps"] += mf.sum()
-            m["reward"] += (reward.double() * mf).sum()
-            g = m["gait"]
+                m.terms[key] += (value.double() * mf).sum()
+            m.steps += mf.sum()
+            m.reward += (reward.double() * mf).sum()
+            g = m.gait
             wm = (walking & mask).double()
             sm = (standing & mask).double()
             single = (diagnostics.single_support & walking & mask).double()
@@ -771,18 +850,17 @@ class Env:
         sole = torch.tensor([0.0, 0.0, 1.0], device=self.device).expand(q.shape[0], 3)
         for chain in self.robot.leg_joint_chains:
             leg = base_quat
-            for name, axis, _, _ in chain[:-2]:
-                axis_t = torch.tensor(axis, device=self.device, dtype=torch.float32).expand(q.shape[0], 3)
-                leg = rot.quat_multiply(leg, rot.quat_from_axis_angle(axis_t, q[:, index[name]]))
-            pitch_name, pitch_axis, pitch_lower, pitch_upper = chain[-2]
-            roll_name, roll_axis, roll_lower, roll_upper = chain[-1]
-            pitch_axis_t = torch.tensor(pitch_axis, device=self.device, dtype=torch.float32)
-            roll_axis_t = torch.tensor(roll_axis, device=self.device, dtype=torch.float32)
+            for joint in chain[:-2]:
+                axis_t = torch.tensor(joint.axis, device=self.device, dtype=torch.float32).expand(q.shape[0], 3)
+                leg = rot.quat_multiply(leg, rot.quat_from_axis_angle(axis_t, q[:, index[joint.name]]))
+            pitch, roll = chain[-2], chain[-1]
+            pitch_axis_t = torch.tensor(pitch.axis, device=self.device, dtype=torch.float32)
+            roll_axis_t = torch.tensor(roll.axis, device=self.device, dtype=torch.float32)
             third = torch.linalg.cross(roll_axis_t, pitch_axis_t)
             side = -1.0 if float(torch.dot(sole[0], third)) < 0 else 1.0
             normal = side * rot.quat_rotate_inverse(leg, sole)
-            q[:, index[roll_name]] = torch.clamp(-torch.asin(torch.clamp(normal @ pitch_axis_t, -1.0, 1.0)), roll_lower, roll_upper)
-            q[:, index[pitch_name]] = torch.clamp(torch.atan2(normal @ roll_axis_t, normal @ third), pitch_lower, pitch_upper)
+            q[:, index[roll.name]] = torch.clamp(-torch.asin(torch.clamp(normal @ pitch_axis_t, -1.0, 1.0)), roll.lower, roll.upper)
+            q[:, index[pitch.name]] = torch.clamp(torch.atan2(normal @ roll_axis_t, normal @ third), pitch.lower, pitch.upper)
         return q
 
     def apply_pushes(self):
@@ -810,8 +888,8 @@ class Env:
         evaluators = self.evaluator[ids]
         for group, mask in (("train", ~evaluators), ("eval", evaluators)):
             if bool(mask.any()):
-                self.metrics[group]["finished_steps"].append(lengths[mask])
-                self.metrics[group]["finished_returns"].append(returns[mask])
+                self.metrics[group].finished_steps.append(lengths[mask])
+                self.metrics[group].finished_returns.append(returns[mask])
         self.record_survival(lengths)
 
     def record_survival(self, steps):
@@ -879,7 +957,7 @@ class Env:
         self.episode_return += reward
         done = fallen | truncated
         next_obs = self.get_robot_observation(state)
-        stepped = SimpleNamespace(**{k: v.clone() for k, v in vars(state).items()})
+        stepped = state.clone()
         ids = torch.nonzero(done).flatten()
         if ids.numel() > 0:
             self.record_finished_episodes(ids)
@@ -893,7 +971,7 @@ class Env:
             obs = self.get_robot_observation(state)
         else:
             obs = next_obs
-        return SimpleNamespace(obs=obs, next_obs=next_obs, stepped=stepped, reward=reward, fallen=fallen, done=done)
+        return StepResult(obs=obs, next_obs=next_obs, stepped=stepped, reward=reward, fallen=fallen, done=done)
 
     def set_fixed_commands(self, forward, turn):
         self.fixed = {"forward": forward.to(self.device, torch.float32), "turn": turn.to(self.device, torch.float32)}
@@ -926,7 +1004,7 @@ class Env:
         wrenches = len(base_signs)
         for k, name in enumerate(sensors):
             partner = ("r_" if name.startswith("l_") else "l_") + name[2:]
-            matrix = torch.tensor(r.mirror_symmetry["force_matrices"][name], dtype=torch.float64)
+            matrix = torch.tensor(r.mirror_symmetry.force_matrices[name], dtype=torch.float64)
             to = wrenches + 6 * k
             source = wrenches + 6 * sensors.index(partner)
             state[to:to + 3, source:source + 3] = matrix
@@ -940,7 +1018,7 @@ class Env:
         speeds = r.joint_speed_limits.tolist()
         torques = r.joint_torque_limits.tolist()
         action = torch.zeros(self.joint_count, self.joint_count, dtype=torch.float64)
-        for j, (p, sign) in enumerate(zip(r.mirror_symmetry["partners"], r.mirror_symmetry["signs"])):
+        for j, (p, sign) in enumerate(zip(r.mirror_symmetry.partners, r.mirror_symmetry.signs)):
             state[joints + 2 * p, joints + 2 * j] = sign * ranges[j] / ranges[p]
             state[joints + 2 * p + 1, joints + 2 * j + 1] = sign * speeds[j] / speeds[p]
             action[p, j] = sign * torques[j] / torques[p]

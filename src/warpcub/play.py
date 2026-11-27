@@ -3,8 +3,9 @@ import math
 import queue
 import time
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import NamedTuple
 
 import mujoco
 import mujoco.viewer
@@ -101,21 +102,29 @@ TRAIL_SAMPLE_SECONDS = 0.2  # 6 cm segments at 0.3 m/s
 TRAIL_LINE_PIXELS = 5.0  # trails are drawn as solid lines: capsules made rendering slow down as the trails grew
 TRAIL_RGB = (0.45, 0.30, 0.18)  # muted orange once lit (the scene lights brighten colours a lot)
 REFERENCE_RGB = (0.21, 0.35, 0.24)  # muted green once lit
+
+
+class KeyHelp(NamedTuple):
+    key: str
+    on_screen: str
+    in_help: str
+
+
 KEY_HELP = [
-    ("up/down", "forward +-0.05", "forward speed"),
-    ("left/right", "turn +-0.05", "turn rate"),
-    ("space", "stand", "stand"),
-    ("5", "sensors on/off", "force-torque sensor display on or off (red part for force, blue arrow for torque)"),
-    ("6", "spiral", "walk an endless outward spiral from a 0.3 m radius"),
-    ("7", "sinusoid", "walk a sinusoid"),
-    ("8", "figure of 8", "walk a figure of 8"),
-    ("9", "random pushes on/off", "random pushes or twists every 3 s on or off, on top of any pattern"),
-    ("F6", "plots: torques (blue left, red right, torso yellow roll, green pitch, purple yaw) / sensors / off",
-     "cycle the plots: joint torques and reference errors, force-torque sensors, off"),
-    ("F7", "trails", "show or hide the pelvis and reference trails"),
-    ("F8", "push/twist", "push or twist a random body once (100-500 N or 50-150 Nm for 0.1 s, shown as an arrow)"),
+    KeyHelp("up/down", "forward +-0.05", "forward speed"),
+    KeyHelp("left/right", "turn +-0.05", "turn rate"),
+    KeyHelp("space", "stand", "stand"),
+    KeyHelp("5", "sensors on/off", "force-torque sensor display on or off (red part for force, blue arrow for torque)"),
+    KeyHelp("6", "spiral", "walk an endless outward spiral from a 0.3 m radius"),
+    KeyHelp("7", "sinusoid", "walk a sinusoid"),
+    KeyHelp("8", "figure of 8", "walk a figure of 8"),
+    KeyHelp("9", "random pushes on/off", "random pushes or twists every 3 s on or off, on top of any pattern"),
+    KeyHelp("F6", "plots: torques (blue left, red right, torso yellow roll, green pitch, purple yaw) / sensors / off",
+            "cycle the plots: joint torques and reference errors, force-torque sensors, off"),
+    KeyHelp("F7", "trails", "show or hide the pelvis and reference trails"),
+    KeyHelp("F8", "push/twist", "push or twist a random body once (100-500 N or 50-150 Nm for 0.1 s, shown as an arrow)"),
 ]
-KEYS_ON_SCREEN = "\n".join("   ".join(f"{key} {on_screen}" for key, on_screen, _ in KEY_HELP if key.startswith("F") == function_keys)
+KEYS_ON_SCREEN = "\n".join("   ".join(f"{k.key} {k.on_screen}" for k in KEY_HELP if k.key.startswith("F") == function_keys)
                            for function_keys in (False, True))
 
 
@@ -140,6 +149,14 @@ def pattern_command(name, seconds):
     raise ValueError(f"unknown driving pattern {name!r}")
 
 
+@dataclass
+class Push:
+    body: int
+    wrench: np.ndarray
+    kind: str
+    size: float
+
+
 def random_push(model, rng):
     """A random body, and a wrench for it: a horizontal force (N) or a twist about a random axis (Nm)."""
     body = int(rng.integers(1, model.nbody))
@@ -154,7 +171,7 @@ def random_push(model, rng):
         size = rng.uniform(*TWIST_TORQUE_RANGE)
         wrench[3:] = size * axis / np.linalg.norm(axis)
         kind = "twist"
-    return body, wrench, kind, size
+    return Push(body, wrench, kind, size)
 
 
 def add_marker(scene, kind, width, start, end, rgba, label=""):
@@ -183,16 +200,15 @@ def draw_push_arrow(scene, data, model, push):
     axis in the twist's direction (Nm, right-hand rule); size in proportion to the strength."""
     if push is None:
         return
-    body, wrench, kind, size = push
-    centre = data.xipos[body].copy()
-    name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body)
-    if kind == "force":
-        add_marker(scene, mujoco.mjtGeom.mjGEOM_ARROW, 0.02, centre, centre + wrench[:3] * FORCE_ARROW_M_PER_N, PUSH_RGBA,
-                   f"{name} {size:.0f} N")
+    centre = data.xipos[push.body].copy()
+    name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, push.body)
+    if push.kind == "force":
+        add_marker(scene, mujoco.mjtGeom.mjGEOM_ARROW, 0.02, centre, centre + push.wrench[:3] * FORCE_ARROW_M_PER_N,
+                   PUSH_RGBA, f"{name} {push.size:.0f} N")
         return
     low, high = TWIST_TORQUE_RANGE
-    radius = TWIST_ARC_RADIUS[0] + (TWIST_ARC_RADIUS[1] - TWIST_ARC_RADIUS[0]) * (size - low) / max(high - low, 1e-9)
-    draw_curved_arrow(scene, centre, wrench[3:], radius, PUSH_RGBA, f"{name} {size:.0f} Nm")
+    radius = TWIST_ARC_RADIUS[0] + (TWIST_ARC_RADIUS[1] - TWIST_ARC_RADIUS[0]) * (push.size - low) / max(high - low, 1e-9)
+    draw_curved_arrow(scene, centre, push.wrench[3:], radius, PUSH_RGBA, f"{name} {push.size:.0f} Nm")
 
 
 class Trail:
@@ -565,6 +581,20 @@ class Recorder:
         print(f"Saved {self.frames / self.fps:.1f} s of video ({self.width}x{self.height}, {self.fps:g} fps) to {self.path}")
 
 
+@dataclass
+class Timing:
+    since: float
+    sim_start: int = 0
+    frames: int = 0
+    steps: int = 0
+    max_steps: int = 0
+    physics: float = 0.0
+    trails: float = 0.0
+    sync: float = 0.0
+    frame_max: float = 0.0
+    dropped: float = 0.0
+
+
 class Player:
     def __init__(self, args, env, policy, config, record):
         self.args, self.env, self.policy = args, env, policy
@@ -674,13 +704,12 @@ class Player:
                 self.push = random_push(model, self.rng)
                 self.push_until = self.steps + int(round(PUSH_SECONDS / env.dt))
                 self.arrow_until = self.steps + int(round((PUSH_SECONDS + PUSH_ARROW_SECONDS) / env.dt))
-                body, _, kind, size = self.push
-                name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body)
-                print(f"{kind}: {size:.0f} {'N' if kind == 'force' else 'Nm'} on {name} for {PUSH_SECONDS:g} s")
+                name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, self.push.body)
+                print(f"{self.push.kind}: {self.push.size:.0f} {'N' if self.push.kind == 'force' else 'Nm'} on {name} "
+                      f"for {PUSH_SECONDS:g} s")
             wrench = pull.copy()
             if self.steps < self.push_until:
-                body, extra, _, _ = self.push
-                wrench[body] += extra
+                wrench[self.push.body] += self.push.wrench
             env.physics.xfrc_applied[0] = torch.as_tensor(wrench, dtype=torch.float32, device=env.device)
             with torch.no_grad():
                 action = self.policy.act_deterministic(self.obs)
@@ -719,7 +748,7 @@ class Player:
             if self.trail_toggled or ((self.trail.changed or self.reference_trail.changed) and redraw):
                 trails_start = time.perf_counter()
                 draw_trails(viewer.user_scn, [(self.trail, self.trails_on), (self.reference_trail, self.trails_on)])
-                self.timing["trails"] += time.perf_counter() - trails_start
+                self.timing.trails += time.perf_counter() - trails_start
                 self.trail_geoms = viewer.user_scn.ngeom
                 self.trail_drawn, self.trail_toggled = self.steps, False
             draw_pull_label(viewer.user_scn, self.trail_geoms, self.data, pulled, label_position, rotating)
@@ -736,15 +765,14 @@ class Player:
 
     def report_timing(self, now):
         t = self.timing
-        span, frames = now - t["since"], t["frames"]
+        span, frames = now - t.since, t.frames
         print(f"timing: {frames / span:.0f} fps, frame {1000 * span / frames:.1f} ms average / "
-              f"{1000 * t['frame_max']:.1f} ms worst, {t['steps'] / frames:.1f} steps per frame "
-              f"(max {t['max_steps']}), per frame: physics {1000 * t['physics'] / frames:.1f} ms, "
-              f"trails {1000 * t['trails'] / frames:.1f} ms, sync {1000 * t['sync'] / frames:.1f} ms; "
-              f"speed {(self.steps - t['sim_start']) * self.env.dt / span:.2f}x real time, "
-              f"dropped {t['dropped']:.2f} s", flush=True)
-        t.update(since=now, frames=0, steps=0, max_steps=0, physics=0.0, trails=0.0, sync=0.0,
-                 frame_max=0.0, dropped=0.0, sim_start=self.steps)
+              f"{1000 * t.frame_max:.1f} ms worst, {t.steps / frames:.1f} steps per frame "
+              f"(max {t.max_steps}), per frame: physics {1000 * t.physics / frames:.1f} ms, "
+              f"trails {1000 * t.trails / frames:.1f} ms, sync {1000 * t.sync / frames:.1f} ms; "
+              f"speed {(self.steps - t.sim_start) * self.env.dt / span:.2f}x real time, "
+              f"dropped {t.dropped:.2f} s", flush=True)
+        self.timing = Timing(since=now, sim_start=self.steps)
 
     def run(self):
         env = self.env
@@ -755,8 +783,7 @@ class Player:
         with mujoco.viewer.launch_passive(self.model, self.data, key_callback=self.on_key) as viewer:
             viewer.cam.distance = 3.0
             start = time.perf_counter()
-            self.timing = {"since": time.perf_counter(), "frames": 0, "steps": 0, "max_steps": 0, "physics": 0.0,
-                           "trails": 0.0, "sync": 0.0, "frame_max": 0.0, "dropped": 0.0, "sim_start": 0}
+            self.timing = Timing(since=time.perf_counter())
             while viewer.is_running():
                 frame_start = time.perf_counter()
                 # One frame: run as many 5 ms physics steps as wall-clock time requires, then draw once. Drawing follows the
@@ -766,24 +793,24 @@ class Player:
                 due = int((time.perf_counter() - start) * self.factor / env.dt) - self.steps if self.factor > 0 else 1
                 if due > MAX_STEPS_PER_FRAME:
                     start += (due - MAX_STEPS_PER_FRAME) * env.dt / self.factor
-                    self.timing["dropped"] += (due - MAX_STEPS_PER_FRAME) * env.dt
+                    self.timing.dropped += (due - MAX_STEPS_PER_FRAME) * env.dt
                     due = MAX_STEPS_PER_FRAME
                 if due <= 0:
                     time.sleep(0.001)
                     continue
                 physics_start = time.perf_counter()
                 self.step_physics(viewer, due, pull, pulled)
-                self.timing["physics"] += time.perf_counter() - physics_start
+                self.timing.physics += time.perf_counter() - physics_start
                 self.draw(viewer, pulled, label_position, rotating)
                 sync_start = time.perf_counter()
                 viewer.sync()
                 now = time.perf_counter()
-                self.timing["sync"] += now - sync_start
-                self.timing["frames"] += 1
-                self.timing["steps"] += due
-                self.timing["max_steps"] = max(self.timing["max_steps"], due)
-                self.timing["frame_max"] = max(self.timing["frame_max"], now - frame_start)
-                if self.args.timing and now - self.timing["since"] >= 5.0:
+                self.timing.sync += now - sync_start
+                self.timing.frames += 1
+                self.timing.steps += due
+                self.timing.max_steps = max(self.timing.max_steps, due)
+                self.timing.frame_max = max(self.timing.frame_max, now - frame_start)
+                if self.args.timing and now - self.timing.since >= 5.0:
                     self.report_timing(now)
 
 
@@ -799,7 +826,7 @@ def sync_data(env, model, data):
 def main():
     parser = argparse.ArgumentParser(
         description="Play a WarpCub checkpoint as one robot in the MuJoCo viewer with the settings its training "
-                    "run recorded. " + "; ".join(f"{key}: {in_help}" for key, _, in_help in KEY_HELP)
+                    "run recorded. " + "; ".join(f"{k.key}: {k.in_help}" for k in KEY_HELP)
                     + "; double-click a body and Ctrl + right drag (or Ctrl + left drag to twist) to pull it.")
     parser.add_argument("checkpoint")
     parser.add_argument("--settings", metavar="CHECKPOINT")

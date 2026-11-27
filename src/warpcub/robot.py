@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import mujoco
@@ -78,6 +78,21 @@ def get_robot_joint_names(model):
 
 
 @dataclass
+class LegJoint:
+    name: str
+    axis: np.ndarray
+    lower: float
+    upper: float
+
+
+@dataclass
+class MirrorSymmetry:
+    partners: list[int]
+    signs: list[float]
+    force_matrices: dict[str, np.ndarray]
+
+
+@dataclass
 class Robot:
     model: mujoco.MjModel
     joint_names: list
@@ -110,8 +125,8 @@ class Robot:
     posture_angular_velocity_indices: torch.Tensor
     foot_pad_linear_velocity_indices: torch.Tensor
     com_velocity_indices: torch.Tensor
-    leg_joint_chains: list
-    mirror_symmetry: dict = field(default_factory=dict)
+    leg_joint_chains: list[list[LegJoint]]
+    mirror_symmetry: MirrorSymmetry | None = None
 
 
 def get_joint_inertias(model, data, joint_ids):
@@ -139,7 +154,7 @@ def calculate_symmetrical_data(model, data, joint_names, sensors):
         here = data.site_xmat[model.site(name).id].reshape(3, 3)
         there = data.site_xmat[model.site(partner(name)).id].reshape(3, 3)
         matrices[name] = here.T @ reflect @ there
-    return {"partners": partners, "signs": signs, "force_matrices": matrices}
+    return MirrorSymmetry(partners, signs, matrices)
 
 
 def initialize(config):
@@ -169,7 +184,7 @@ def initialize(config):
         for name in leg:
             j = model.joint(name).id
             joint_lower, joint_upper = model.jnt_range[j]
-            joints.append((name, data.xaxis[j].copy(), float(joint_lower), float(joint_upper)))
+            joints.append(LegJoint(name, data.xaxis[j].copy(), float(joint_lower), float(joint_upper)))
         leg_joint_chains.append(joints)
     # Sensors that measure the child-to-parent force; their readings are sign-flipped
     force_torque_sensor_signs = [

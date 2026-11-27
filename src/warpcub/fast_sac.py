@@ -20,6 +20,7 @@ Where this differs from the paper:
 """
 import math
 import os
+from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -134,6 +135,18 @@ class NoiseStreams:
         rows = self.sequences[ids, self.cursor[ids]]
         self.cursor[ids] += 1
         return rows
+
+
+@dataclass
+class LearnStats:
+    learning_rate: float
+    possible_gradient_steps: int
+    temperature: float
+    gradient_steps: int = 0
+    policy_loss: float = 0.0
+    value_loss: float = 0.0
+    entropy: float = 0.0
+    explained_variance: float = 0.0
 
 
 def save_atomically(data, path):
@@ -332,11 +345,8 @@ class FastSac:
     def learn(self, rollout):
         self.store(rollout["states"], rollout["actions"], rollout["rewards"], rollout["next_states"], rollout["terminals"])
         self.update_count += 1
-        stats = {"learning_rate": self.learning_rate, "possible_gradient_steps": self.gradient_steps, "gradient_steps": 0,
-                 "policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "explained_variance": 0.0}
         if self.filled < self.batch_size or self.gradient_steps <= 0:
-            stats["temperature"] = self.log_alpha.detach().exp().item()
-            return stats
+            return LearnStats(self.learning_rate, self.gradient_steps, self.log_alpha.detach().exp().item())
         critic_sum = torch.zeros((), device=self.device)
         actor_sum = torch.zeros((), device=self.device)
         entropy_sum = torch.zeros((), device=self.device)
@@ -359,11 +369,11 @@ class FastSac:
                                    self.expected_value(self.critic2(states, actions).float()))
             targeted = (target * self.support).sum(-1)
             explained = 1.0 - (targeted - predicted).var() / (targeted.var() + 1e-8)
-        stats.update({
-            "policy_loss": float(actor_sum) / max(1, actor_steps), "value_loss": float(critic_sum) / self.gradient_steps,
-            "entropy": float(entropy_sum) / max(1, actor_steps), "explained_variance": float(explained),
-            "gradient_steps": self.gradient_steps, "temperature": self.log_alpha.detach().exp().item()})
-        return stats
+        return LearnStats(
+            learning_rate=self.learning_rate, possible_gradient_steps=self.gradient_steps,
+            temperature=self.log_alpha.detach().exp().item(), gradient_steps=self.gradient_steps,
+            policy_loss=float(actor_sum) / max(1, actor_steps), value_loss=float(critic_sum) / self.gradient_steps,
+            entropy=float(entropy_sum) / max(1, actor_steps), explained_variance=float(explained))
 
     def architecture(self):
         return {"atoms": self.atoms, "actor_hidden": self.actor_hidden, "critic_hidden": self.critic_hidden,

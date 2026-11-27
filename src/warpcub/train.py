@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -127,9 +128,32 @@ def ratio(numerator, denominator):
     return "" if denominator <= 0 else repr(float(numerator) / float(denominator))
 
 
+@dataclass
+class EpisodeStats:
+    count: int = 0
+    return_mean: float = 0.0
+    return_per_step: float = 0.0
+    steps_mean: float = 0.0
+    steps_p10: float = 0.0
+    steps_p50: float = 0.0
+    steps_p90: float = 0.0
+    survival_fraction: float = 0.0
+    seconds_mean: float = 0.0
+    histogram: tuple[float, ...] = ()
+
+
+@dataclass
+class SnapshotWindow:
+    entropy_sum: float = 0.0
+    updates: int = 0
+    return_sum: float = 0.0
+    seconds_sum: float = 0.0
+    episode_updates: int = 0
+
+
 def episode_stats(steps_chunks, return_chunks, limit_steps, dt):
     if not steps_chunks:
-        return {"count": 0}
+        return EpisodeStats()
     steps = torch.cat(steps_chunks).double()
     returns = torch.cat(return_chunks).double()
     count = steps.numel()
@@ -138,18 +162,17 @@ def episode_stats(steps_chunks, return_chunks, limit_steps, dt):
     def at(q):
         return float(ordered[int(q * (count - 1))])
 
-    histogram = []
+    histogram = ()
     if limit_steps > 0:
         bins = torch.clamp((steps * HISTOGRAM_BINS / limit_steps).long(), max=HISTOGRAM_BINS - 1)
-        histogram = (torch.bincount(bins, minlength=HISTOGRAM_BINS).double() / count).tolist()
+        histogram = tuple((torch.bincount(bins, minlength=HISTOGRAM_BINS).double() / count).tolist())
     total_steps = float(steps.sum())
-    return {
-        "count": count, "return_mean": float(returns.sum()) / count,
-        "return_per_step": float(returns.sum()) / total_steps if total_steps > 0 else 0.0,
-        "steps_mean": total_steps / count, "steps_p10": at(0.10), "steps_p50": at(0.50), "steps_p90": at(0.90),
-        "survival_fraction": float((steps >= limit_steps).double().mean()),
-        "seconds_mean": total_steps / count * dt, "histogram": histogram,
-    }
+    return EpisodeStats(
+        count=count, return_mean=float(returns.sum()) / count,
+        return_per_step=float(returns.sum()) / total_steps if total_steps > 0 else 0.0,
+        steps_mean=total_steps / count, steps_p10=at(0.10), steps_p50=at(0.50), steps_p90=at(0.90),
+        survival_fraction=float((steps >= limit_steps).double().mean()),
+        seconds_mean=total_steps / count * dt, histogram=histogram)
 
 
 def gait_columns(gait, dt):
@@ -193,7 +216,7 @@ class Trainer:
         self.best_window_entropy = float("inf")
         self.best_window_return = -float("inf")
         self.best_window_seconds = -float("inf")
-        self.window = {"entropy": 0.0, "updates": 0, "return": 0.0, "seconds": 0.0, "episode_updates": 0}
+        self.window = SnapshotWindow()
         self.training_ids = torch.nonzero(~env.evaluator).flatten()
         self.evaluation_ids = torch.nonzero(env.evaluator).flatten()
         self.latest = None
@@ -244,8 +267,8 @@ class Trainer:
             train = env.metrics["train"]
             evaluation = env.metrics["eval"]
             limit_steps = int(round(c.max_episode_seconds / env.dt))
-            episodes = episode_stats(train["finished_steps"], train["finished_returns"], limit_steps, env.dt)
-            eval_episodes = episode_stats(evaluation["finished_steps"], evaluation["finished_returns"], limit_steps, env.dt)
+            episodes = episode_stats(train.finished_steps, train.finished_returns, limit_steps, env.dt)
+            eval_episodes = episode_stats(evaluation.finished_steps, evaluation.finished_returns, limit_steps, env.dt)
             self.append_metrics(csv_path, stats, episodes, eval_episodes)
             self.log(stats, episodes, eval_episodes)
             self.latest = (stats, episodes)
@@ -273,33 +296,34 @@ class Trainer:
         c = self.config
         env = self.env
         fresh = not path.exists()
-        has = episodes["count"] > 0
+        has = episodes.count > 0
 
         def field(key):
-            return repr(float(episodes[key])) if has else ""
+            return repr(float(getattr(episodes, key))) if has else ""
 
         train = env.metrics["train"]
         evaluation = env.metrics["eval"]
-        steps = float(train["steps"])
-        row = [str(self.update_count), repr(self.elapsed()), str(episodes["count"]), repr(stats["policy_loss"]),
-               repr(stats["value_loss"]), repr(stats["entropy"]), str(stats.get("gradient_steps", 0)),
-               str(stats.get("possible_gradient_steps", 0)), repr(stats.get("explained_variance", 0.0)),
-               repr(stats.get("learning_rate", 0.0)), field("return_mean"), field("return_per_step"), field("steps_mean"),
+        steps = float(train.steps)
+        row = [str(self.update_count), repr(self.elapsed()), str(episodes.count), repr(stats.policy_loss),
+               repr(stats.value_loss), repr(stats.entropy), str(stats.gradient_steps),
+               str(stats.possible_gradient_steps), repr(stats.explained_variance),
+               repr(stats.learning_rate), field("return_mean"), field("return_per_step"), field("steps_mean"),
                field("steps_p10"), field("steps_p50"), field("steps_p90"), field("survival_fraction"),
                field("seconds_mean"), repr(float(c.max_episode_seconds))]
-        row += [ratio(train["terms"][t], steps) for t in TERMS]
-        row += gait_columns(train["gait"], env.dt)
-        histogram = episodes.get("histogram") or []
+        row += [ratio(train.terms[t], steps) for t in TERMS]
+        row += gait_columns(train.gait, env.dt)
+        histogram = episodes.histogram or []
         row += [repr(v) if has and histogram else "" for v in (histogram or [0.0] * HISTOGRAM_BINS)]
-        eval_has = eval_episodes["count"] > 0
-        row += [str(eval_episodes["count"])]
-        row += [repr(float(eval_episodes[k])) if eval_has else "" for k in ("return_mean", "seconds_mean", "survival_fraction")]
-        eval_steps = float(evaluation["steps"])
-        row += [ratio(evaluation["reward"], eval_steps)]
-        row += [ratio(evaluation["terms"][t], eval_steps) for t in TERMS]
-        row += gait_columns(evaluation["gait"], env.dt)
-        row += [repr(stats["temperature"]) if stats.get("temperature", 0.0) > 0 else "", repr(env.push_scale),
-                ratio(train["reward"], steps)]
+        eval_has = eval_episodes.count > 0
+        row += [str(eval_episodes.count)]
+        row += [repr(float(getattr(eval_episodes, k))) if eval_has else ""
+                for k in ("return_mean", "seconds_mean", "survival_fraction")]
+        eval_steps = float(evaluation.steps)
+        row += [ratio(evaluation.reward, eval_steps)]
+        row += [ratio(evaluation.terms[t], eval_steps) for t in TERMS]
+        row += gait_columns(evaluation.gait, env.dt)
+        row += [repr(stats.temperature) if stats.temperature > 0 else "", repr(env.push_scale),
+                ratio(train.reward, steps)]
         with path.open("a") as handle:
             if fresh:
                 handle.write(",".join(metrics_header()) + "\n")
@@ -311,18 +335,18 @@ class Trainer:
     def log(self, stats, episodes, eval_episodes):
         env = self.env
         train = env.metrics["train"]
-        reward_now = float(train["reward"]) / max(1.0, float(train["steps"]))
+        reward_now = float(train.reward) / max(1.0, float(train.steps))
         parts = [f"update={self.update_count}", f"t={self.elapsed():.0f}s", f"reward/step={reward_now:+.3f}",
-                 f"lr={stats.get('learning_rate', 0.0):.2e}",
-                 f"policy_loss={stats['policy_loss']:.4f}", f"value_loss={stats['value_loss']:.4f}",
-                 f"entropy={stats['entropy']:.3f}"]
-        if stats.get("temperature"):
-            parts.append(f"temperature={stats['temperature']:.5f}")
-        if episodes["count"]:
-            parts += [f"episodes={episodes['count']}", f"return={episodes['return_mean']:.2f}",
-                      f"length={episodes['seconds_mean']:.2f}s", f"survival={episodes['survival_fraction']:.3f}"]
-        if eval_episodes["count"]:
-            parts += [f"eval_return={eval_episodes['return_mean']:.2f}", f"eval_length={eval_episodes['seconds_mean']:.2f}s"]
+                 f"lr={stats.learning_rate:.2e}",
+                 f"policy_loss={stats.policy_loss:.4f}", f"value_loss={stats.value_loss:.4f}",
+                 f"entropy={stats.entropy:.3f}"]
+        if stats.temperature:
+            parts.append(f"temperature={stats.temperature:.5f}")
+        if episodes.count:
+            parts += [f"episodes={episodes.count}", f"return={episodes.return_mean:.2f}",
+                      f"length={episodes.seconds_mean:.2f}s", f"survival={episodes.survival_fraction:.3f}"]
+        if eval_episodes.count:
+            parts += [f"eval_return={eval_episodes.return_mean:.2f}", f"eval_length={eval_episodes.seconds_mean:.2f}s"]
         parts.append(f"push={env.push_scale:.2f}")
         print(" ".join(parts), flush=True)
 
@@ -331,20 +355,20 @@ class Trainer:
         if interval <= 0:
             return
         w = self.window
-        w["entropy"] += stats["entropy"]
-        w["updates"] += 1
-        if episodes["count"] > 0:
-            w["return"] += episodes["return_mean"]
-            w["seconds"] += episodes["seconds_mean"]
-            w["episode_updates"] += 1
+        w.entropy_sum += stats.entropy
+        w.updates += 1
+        if episodes.count > 0:
+            w.return_sum += episodes.return_mean
+            w.seconds_sum += episodes.seconds_mean
+            w.episode_updates += 1
         if self.update_count % interval != 0:
             return
-        n = max(1, w["updates"])
-        entropy = w["entropy"] / n
-        had = w["episode_updates"] > 0
-        return_mean = w["return"] / w["episode_updates"] if had else 0.0
-        seconds_mean = w["seconds"] / w["episode_updates"] if had else 0.0
-        self.window = {"entropy": 0.0, "updates": 0, "return": 0.0, "seconds": 0.0, "episode_updates": 0}
+        n = max(1, w.updates)
+        entropy = w.entropy_sum / n
+        had = w.episode_updates > 0
+        return_mean = w.return_sum / w.episode_updates if had else 0.0
+        seconds_mean = w.seconds_sum / w.episode_updates if had else 0.0
+        self.window = SnapshotWindow()
         better_entropy = entropy < self.best_window_entropy
         better_return = had and return_mean > self.best_window_return
         better_length = had and seconds_mean > self.best_window_seconds
@@ -366,21 +390,21 @@ class Trainer:
         print(f"update {self.update_count}: wrote {target} ({improved} improved)", flush=True)
 
     def maybe_best(self, episodes):
-        if episodes["count"] <= 0:
+        if episodes.count <= 0:
             return
-        if episodes["return_mean"] > self.best_return:
-            self.best_return = episodes["return_mean"]
+        if episodes.return_mean > self.best_return:
+            self.best_return = episodes.return_mean
             self.write_best(".best_return", episodes, "highest mean return of any single update in this run")
 
     def write_best(self, suffix, episodes, reason):
         target = Path(f"{self.checkpoint}{suffix}")
-        saved = {"update": self.update_count, "reason": reason, "return_mean": episodes["return_mean"],
-                 "episode_seconds_mean": episodes["seconds_mean"], "episodes": episodes["count"]}
+        saved = {"update": self.update_count, "reason": reason, "return_mean": episodes.return_mean,
+                 "episode_seconds_mean": episodes.seconds_mean, "episodes": episodes.count}
         self.save_checkpoint()
         copy_checkpoint(self.checkpoint, target, saved)
         Path(f"{target}.status").write_text(
-            f"update={self.update_count}\nreturn_mean={episodes['return_mean']}\n"
-            f"episode_seconds_mean={episodes['seconds_mean']}\nepisodes={episodes['count']}\n")
+            f"update={self.update_count}\nreturn_mean={episodes.return_mean}\n"
+            f"episode_seconds_mean={episodes.seconds_mean}\nepisodes={episodes.count}\n")
 
 
 def copy_atomically(source, target):
@@ -403,9 +427,9 @@ def copy_checkpoint(source, target, saved):
 
 def write_status(checkpoint, update, episodes, stats, env):
     Path(f"{checkpoint}.status").write_text(
-        f"update={update}\nepisodes={episodes['count']}\npolicy_loss={stats['policy_loss']}\n"
-        f"value_loss={stats['value_loss']}\nentropy={stats['entropy']}\n"
-        f"explained_variance={stats.get('explained_variance', 0.0)}\npush_scale={env.push_scale}\n")
+        f"update={update}\nepisodes={episodes.count}\npolicy_loss={stats.policy_loss}\n"
+        f"value_loss={stats.value_loss}\nentropy={stats.entropy}\n"
+        f"explained_variance={stats.explained_variance}\npush_scale={env.push_scale}\n")
 
 
 def copy_metrics_history(resume_from, checkpoint, update):
