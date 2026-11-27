@@ -5,6 +5,7 @@ import queue
 import time
 from collections import deque
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -13,6 +14,7 @@ import mujoco.viewer
 import numpy as np
 import numpy.typing as npt
 import torch
+
 from warpcub import rotations as rot
 from warpcub.checkpoint import build_env, recorded_config
 from warpcub.config import Config
@@ -298,8 +300,8 @@ class Trail:
             dt: Physics timestep (s).
             rgb: Its colour.
         """
-        self.every = max(1, int(round(TRAIL_SAMPLE_SECONDS / dt)))
-        self.points: deque[Array | None] = deque(maxlen=int(round(TRAIL_SECONDS / TRAIL_SAMPLE_SECONDS)) + 1)
+        self.every = max(1, round(TRAIL_SAMPLE_SECONDS / dt))
+        self.points: deque[Array | None] = deque(maxlen=round(TRAIL_SECONDS / TRAIL_SAMPLE_SECONDS) + 1)
         self.rgb = rgb
         self.steps = 0
         self.changed = False
@@ -453,7 +455,7 @@ class LivePlots:
         """
         self.dt = dt
         self.every = max(1, math.ceil(PLOT_SECONDS / dt / (mujoco.mjMAXLINEPNT - 1)))
-        length = int(round(PLOT_SECONDS / (dt * self.every))) + 1
+        length = round(PLOT_SECONDS / (dt * self.every)) + 1
         self.times: deque[float] = deque(maxlen=length)
         self.values: deque[Array] = deque(maxlen=length)
         self.steps = 0
@@ -602,7 +604,7 @@ def draw_curved_arrow(scene: mujoco.MjvScene, centre: Array, axis: Array, radius
     angles = np.linspace(0.0, 1.5 * math.pi, 19)
     points = [centre + radius * (u * math.cos(a) + v * math.sin(a)) for a in angles]
     width = max(0.004, 0.06 * radius)
-    for start, end in zip(points[:-1], points[1:]):
+    for start, end in pairwise(points):
         add_marker(scene, mujoco.mjtGeom.mjGEOM_CAPSULE, width, start, end, rgba)
     tangent = -u * math.sin(angles[-1]) + v * math.cos(angles[-1])
     add_marker(scene, mujoco.mjtGeom.mjGEOM_ARROW, 2.5 * width, points[-1], points[-1] + 0.35 * radius * tangent, rgba,
@@ -630,7 +632,7 @@ def show_sensors(scene: mujoco.MjvScene, model: mujoco.MjModel, data: mujoco.MjD
         force_level = float(np.abs(force).max()) / force_range
         torque_level = float(np.abs(torque).max()) / float(torque_ranges[i])
         red = min(force_level, 1.0) ** SENSOR_DISPLAY_GAMMA
-        for g, rgba in zip(meshes, base):
+        for g, rgba in zip(meshes, base, strict=True):
             model.geom_rgba[g, :3] = (1.0 - red) * rgba[:3] + red * SENSOR_RED
             model.geom_rgba[g, 3] = rgba[3]
         short = name.replace("_ft_sensor", "")
@@ -1010,7 +1012,7 @@ class Player:
                 continue
             if kind == "push demo":
                 self.push_demo = not self.push_demo
-                self.next_push = self.steps + int(round(DEMO_PUSH_INTERVAL / env.dt))
+                self.next_push = self.steps + round(DEMO_PUSH_INTERVAL / env.dt)
                 print(f"random pushes {'on' if self.push_demo else 'off'}")
                 continue
             if kind == "pattern":
@@ -1071,12 +1073,12 @@ class Player:
                 self.pattern_steps += 1
             if self.push_demo and self.steps >= self.next_push:
                 self.push_requested = True
-                self.next_push += int(round(DEMO_PUSH_INTERVAL / env.dt))
+                self.next_push += round(DEMO_PUSH_INTERVAL / env.dt)
             if self.push_requested:
                 self.push_requested = False
                 self.push = random_push(model, self.rng)
-                self.push_until = self.steps + int(round(PUSH_SECONDS / env.dt))
-                self.arrow_until = self.steps + int(round((PUSH_SECONDS + PUSH_ARROW_SECONDS) / env.dt))
+                self.push_until = self.steps + round(PUSH_SECONDS / env.dt)
+                self.arrow_until = self.steps + round((PUSH_SECONDS + PUSH_ARROW_SECONDS) / env.dt)
                 name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, self.push.body)
                 print(f"{self.push.kind}: {self.push.size:.0f} {'N' if self.push.kind == 'force' else 'Nm'} on {name} "
                       f"for {PUSH_SECONDS:g} s")
@@ -1127,7 +1129,7 @@ class Player:
         viewer.cam.lookat[:] = self.data.qpos[0:3]
         viewer.set_texts(self.overlay_texts(pulled))
         with viewer.lock():
-            redraw = self.steps - self.trail_drawn >= int(round(TRAIL_REDRAW_SECONDS / env.dt))
+            redraw = self.steps - self.trail_drawn >= round(TRAIL_REDRAW_SECONDS / env.dt)
             if self.trail_toggled or ((self.trail.changed or self.reference_trail.changed) and redraw):
                 trails_start = time.perf_counter()
                 draw_trails(viewer.user_scn, [(self.trail, self.trails_on), (self.reference_trail, self.trails_on)])

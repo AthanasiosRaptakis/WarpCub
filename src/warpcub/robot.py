@@ -273,19 +273,17 @@ def calculate_symmetrical_data(model: mujoco.MjModel, data: mujoco.MjData, joint
         swapped = {"l_": "r_", "r_": "l_"}.get(name[:2])
         return swapped + name[2:] if swapped else name
 
-    partners: list[int] = []
-    signs: list[float] = []
-    for name in joint_names:
-        x, y, z = data.xaxis[model.joint(name).id]
-        alignment = np.array([-x, y, -z]) @ data.xaxis[model.joint(partner(name)).id]
-        partners.append(joint_names.index(partner(name)))
-        signs.append(float(np.sign(alignment)))
+    def joint_axis(name: str) -> npt.NDArray[np.float64]:
+        return np.asarray(data.xaxis[model.joint(name).id], dtype=np.float64)
+
+    def site_rotation(name: str) -> npt.NDArray[np.float64]:
+        return np.asarray(data.site_xmat[model.site(name).id].reshape(3, 3), dtype=np.float64)
+
+    mirror_axis_signs = np.array([-1.0, 1.0, -1.0])
+    partners = [joint_names.index(partner(name)) for name in joint_names]
+    signs = [float(np.sign(mirror_axis_signs * joint_axis(name) @ joint_axis(partner(name)))) for name in joint_names]
     reflect = np.diag([1.0, -1.0, 1.0])
-    matrices: dict[str, npt.NDArray[np.float64]] = {}
-    for name in sensors:
-        here = data.site_xmat[model.site(name).id].reshape(3, 3)
-        there = data.site_xmat[model.site(partner(name)).id].reshape(3, 3)
-        matrices[name] = here.T @ reflect @ there
+    matrices = {name: site_rotation(name).T @ reflect @ site_rotation(partner(name)) for name in sensors}
     return MirrorSymmetry(partners, signs, matrices)
 
 
@@ -318,14 +316,14 @@ def initialize(config: Config) -> Robot:
     foot_pad_half_length = float(model.geom_size[pads, :2].max())
     hips = [model.body(HIP_LINKS[name[0]]).id for name in FOOT_LINKS]
     hip_to_foot_pad_distance = float(np.linalg.norm(data.xpos[feet] - data.xpos[hips], axis=1).max())
-    leg_joint_chains = []  # per leg: (name, rotation axis at the zero pose, lower limit, upper limit) for each joint
-    for leg in LEG_JOINTS:
-        joints = []
-        for name in leg:
-            j = model.joint(name).id
-            joint_lower, joint_upper = model.jnt_range[j]
-            joints.append(LegJoint(name, data.xaxis[j].copy(), float(joint_lower), float(joint_upper)))
-        leg_joint_chains.append(joints)
+
+    def leg_joint(name: str) -> LegJoint:
+        j = model.joint(name).id
+        joint_lower, joint_upper = model.jnt_range[j]
+        return LegJoint(name, data.xaxis[j].copy(), float(joint_lower), float(joint_upper))
+
+    # per leg: (name, rotation axis at the zero pose, lower limit, upper limit) for each joint
+    leg_joint_chains = [[leg_joint(name) for name in leg] for leg in LEG_JOINTS]
     # Sensors that measure the child-to-parent force; their readings are sign-flipped
     force_torque_sensor_signs = [-1.0 if load_sensor_direction_from_xml(model, name) == "child_to_parent" else 1.0
                                  for name in FORCE_TORQUE_SENSORS]

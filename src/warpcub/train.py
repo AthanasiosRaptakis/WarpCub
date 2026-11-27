@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import torch
+
 from warpcub.config import Config, load_config, save_config
-from warpcub.env import Env, TERMS
+from warpcub.env import TERMS, Env
 from warpcub.fast_sac import FastSac, LearnStats
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -427,7 +428,7 @@ class Trainer:
             stats = self.policy.learn(rollout)
             train = env.metrics["train"]
             evaluation = env.metrics["eval"]
-            limit_steps = int(round(c.max_episode_seconds / env.dt))
+            limit_steps = round(c.max_episode_seconds / env.dt)
             episodes = episode_stats(train.finished_steps, train.finished_returns, limit_steps, env.dt)
             eval_episodes = episode_stats(evaluation.finished_steps, evaluation.finished_returns, limit_steps, env.dt)
             self.append_metrics(csv_path, stats, episodes, eval_episodes)
@@ -679,7 +680,7 @@ def copy_metrics_history(resume_from: Path, checkpoint: Path, update: int) -> No
         rows = []
         for line in lines[1:]:
             fields = line.split(",")
-            values = dict(zip(old_header, fields))
+            values = dict(zip(old_header, fields, strict=False))
             try:
                 if int(values.get("update", "0")) > update:
                     continue

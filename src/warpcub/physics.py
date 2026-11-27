@@ -1,8 +1,8 @@
 """MuJoCo Warp simulation of many robots on one GPU, with torch views of its arrays."""
 import mujoco
+import mujoco_warp as mjw
 import torch
 import warp as wp
-import mujoco_warp as mjw
 
 from warpcub import robot as robot_module
 from warpcub.config import Config

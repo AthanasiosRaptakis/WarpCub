@@ -21,6 +21,7 @@ Where this differs from the paper:
 import math
 import os
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import torch
@@ -47,11 +48,8 @@ def trunk(input_size: int, hidden: list[int], activation: str) -> nn.Sequential:
     Returns:
         The layers, as one module.
     """
-    layers = []
-    width = input_size
-    for size in hidden:
-        layers += [nn.Linear(width, size), nn.LayerNorm(size), ACTIVATIONS[activation]()]
-        width = size
+    layers = [layer for width, size in pairwise([input_size, *hidden])
+              for layer in (nn.Linear(width, size), nn.LayerNorm(size), ACTIVATIONS[activation]())]
     return nn.Sequential(*layers)
 
 

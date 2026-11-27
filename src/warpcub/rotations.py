@@ -109,7 +109,7 @@ def tilt_of(q: torch.Tensor) -> torch.Tensor:
     Returns:
         Tilt angles (rad), 0 when upright.
     """
-    w, x, y, z = q.unbind(-1)
+    _, x, y, _ = q.unbind(-1)
     return torch.acos(torch.clamp(1.0 - 2.0 * (x * x + y * y), -1.0, 1.0))
 
 

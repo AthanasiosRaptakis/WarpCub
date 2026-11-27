@@ -7,8 +7,8 @@ from typing import Any, cast
 import torch
 
 from warpcub import physics as ph
-from warpcub import rotations as rot
 from warpcub import robot as robot_module
+from warpcub import rotations as rot
 from warpcub.config import Config
 
 LEFT, RIGHT = 1, 2
@@ -328,7 +328,7 @@ class Env:
         self.evaluator = torch.zeros(self.num_envs, dtype=torch.bool, device=d)
         self.evaluator[torch.arange(evaluators, device=d) * self.num_envs // evaluators] = True
         rate = float(c.force_torque_update_rate)
-        self.sensor_period_steps = max(1, int(round(1.0 / (rate * self.dt)))) if rate > 0 else 1
+        self.sensor_period_steps = max(1, round(1.0 / (rate * self.dt))) if rate > 0 else 1
 
     def setup_state(self) -> None:
         """Allocate the per-robot state: commands, heading control, gait timers, previous actions and sensors."""
@@ -968,10 +968,10 @@ class Env:
             "linear_velocity": c.linear_velocity_weight * linear_score,
             "angular_velocity": c.angular_velocity_weight * torch.exp(-(yaw_rate_error ** 2) / angular_sigma),
         }
-        diagnostics = dict(
-            forward_speed=forward_speed, forward_command=self.forward.clone(),
-            linear_error=torch.sqrt(linear_error_squared), yaw_error=yaw_rate_error.abs(), linear_score=linear_score,
-            yaw_rate=yaw_rate, yaw_command=self.yaw_rate.clone())
+        diagnostics = {
+            "forward_speed": forward_speed, "forward_command": self.forward.clone(),
+            "linear_error": torch.sqrt(linear_error_squared), "yaw_error": yaw_rate_error.abs(),
+            "linear_score": linear_score, "yaw_rate": yaw_rate, "yaw_command": self.yaw_rate.clone()}
         return terms, diagnostics
 
     def compute_gait_terms(
@@ -1044,8 +1044,8 @@ class Env:
         }
         gait = GaitContacts(desired=desired, segment=segment, walking=walking, left_contact=left_contact,
                                right_contact=right_contact, actual=actual)
-        diagnostics = dict(touchdowns=touchdowns, touchdown_air_time=touchdown_air,
-                           double_support=actual == (LEFT | RIGHT))
+        diagnostics = {"touchdowns": touchdowns, "touchdown_air_time": touchdown_air,
+                       "double_support": actual == (LEFT | RIGHT)}
         return terms, gait, diagnostics
 
     def compute_swing_terms(self, state: RobotState, gait: GaitContacts, roll: torch.Tensor,
@@ -1095,8 +1095,8 @@ class Env:
             "swing_height": c.swing_height_weight * swing_score,
             "swing_height_penalty": c.swing_height_penalty_weight * swing_height_error,
         }
-        diagnostics = dict(single_support=single_actual,
-                           swing_clearance=torch.where(single_actual, actual_clearance, 0.0))
+        diagnostics = {"single_support": single_actual,
+                       "swing_clearance": torch.where(single_actual, actual_clearance, 0.0)}
         return terms, diagnostics
 
     def compute_capture_point_terms(self, state: RobotState) -> dict[str, torch.Tensor]:
@@ -1479,7 +1479,7 @@ class Env:
         speeds = r.joint_speed_limits.tolist()
         torques = r.joint_torque_limits.tolist()
         action = torch.zeros(self.joint_count, self.joint_count, dtype=torch.float64)
-        for j, (p, sign) in enumerate(zip(mirror.partners, mirror.signs)):
+        for j, (p, sign) in enumerate(zip(mirror.partners, mirror.signs, strict=True)):
             state[joints + 2 * p, joints + 2 * j] = sign * ranges[j] / ranges[p]
             state[joints + 2 * p + 1, joints + 2 * j + 1] = sign * speeds[j] / speeds[p]
             action[p, j] = sign * torques[j] / torques[p]
