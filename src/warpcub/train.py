@@ -9,17 +9,18 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import torch
-from warpcub.config import load_config, save_config
+from warpcub.config import Config, load_config, save_config
 from warpcub.env import Env, TERMS
-from warpcub.fast_sac import FastSac
+from warpcub.fast_sac import FastSac, LearnStats
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 HISTOGRAM_BINS = 10
 
 
-def checkpoint_family(checkpoint):
+def checkpoint_family(checkpoint: str | Path) -> Path:
     candidate = Path(checkpoint)
     if candidate.suffix.startswith(".u") and candidate.suffix[2:].isdigit():
         candidate = candidate.with_suffix("")
@@ -28,11 +29,11 @@ def checkpoint_family(checkpoint):
     return candidate
 
 
-def checkpoint_taken(path):
+def checkpoint_taken(path: Path) -> bool:
     return path.parent.is_dir() and any(entry.name.startswith(path.name) for entry in path.parent.iterdir())
 
 
-def get_unused_checkpoint_path(requested):
+def get_unused_checkpoint_path(requested: str | Path) -> Path:
     candidate = checkpoint_family(requested)
     if not checkpoint_taken(candidate):
         return candidate
@@ -45,15 +46,15 @@ def get_unused_checkpoint_path(requested):
     return candidate.with_name(f"{base}_{n}{candidate.suffix}")
 
 
-def metadata_path(checkpoint):
+def metadata_path(checkpoint: str | Path) -> Path:
     return Path(f"{checkpoint}.metadata.json")
 
 
-def config_path(checkpoint):
+def config_path(checkpoint: str | Path) -> Path:
     return Path(f"{checkpoint}.config.json")
 
 
-def resumed_update(checkpoint):
+def resumed_update(checkpoint: str | Path) -> int | None:
     suffix = Path(checkpoint).suffix
     if suffix.startswith(".u") and suffix[2:].isdigit():
         return int(suffix[2:])
@@ -67,7 +68,7 @@ def resumed_update(checkpoint):
     return None
 
 
-def load_training_history(resume_from):
+def load_training_history(resume_from: str | Path) -> list[dict[str, Any]]:
     for source in (metadata_path(resume_from), metadata_path(checkpoint_family(resume_from))):
         try:
             return list(json.loads(source.read_text()).get("runs", []))
@@ -76,8 +77,8 @@ def load_training_history(resume_from):
     return []
 
 
-def code_version():
-    def git(*arguments):
+def code_version() -> str:
+    def git(*arguments: str) -> str:
         result = subprocess.run(["git", "-C", str(REPOSITORY), *arguments], capture_output=True, text=True, check=False)
         return result.stdout.strip() if result.returncode == 0 else ""
 
@@ -87,7 +88,7 @@ def code_version():
     return f"{commit} plus uncommitted changes" if git("status", "--porcelain", "--untracked-files=no") else commit
 
 
-def write_run_metadata(checkpoint, resume_from, config):
+def write_run_metadata(checkpoint: Path, resume_from: Path | None, config: Config) -> None:
     run = {
         "checkpoint": str(checkpoint),
         "metrics": f"{checkpoint}.metrics.csv",
@@ -103,7 +104,7 @@ def write_run_metadata(checkpoint, resume_from, config):
     save_config(config, config_path(checkpoint))
 
 
-def metrics_header():
+def metrics_header() -> list[str]:
     header = [
         "update", "wall_seconds", "episodes", "policy_loss", "value_loss", "entropy",
         "gradient_steps", "possible_gradient_steps", "explained_variance", "learning_rate", "return_mean",
@@ -124,7 +125,7 @@ def metrics_header():
     return header
 
 
-def ratio(numerator, denominator):
+def ratio(numerator: float | torch.Tensor, denominator: float) -> str:
     return "" if denominator <= 0 else repr(float(numerator) / float(denominator))
 
 
@@ -151,7 +152,7 @@ class SnapshotWindow:
     episode_updates: int = 0
 
 
-def episode_stats(steps_chunks, return_chunks, limit_steps, dt):
+def episode_stats(steps_chunks: list[torch.Tensor], return_chunks: list[torch.Tensor], limit_steps: int, dt: float) -> EpisodeStats:
     if not steps_chunks:
         return EpisodeStats()
     steps = torch.cat(steps_chunks).double()
@@ -159,7 +160,7 @@ def episode_stats(steps_chunks, return_chunks, limit_steps, dt):
     count = steps.numel()
     ordered = torch.sort(steps).values
 
-    def at(q):
+    def at(q: float) -> float:
         return float(ordered[int(q * (count - 1))])
 
     histogram = ()
@@ -175,7 +176,7 @@ def episode_stats(steps_chunks, return_chunks, limit_steps, dt):
         seconds_mean=total_steps / count * dt, histogram=histogram)
 
 
-def gait_columns(gait, dt):
+def gait_columns(gait: dict[str, torch.Tensor], dt: float) -> list[str]:
     g = {k: float(v) for k, v in gait.items()}
     walking = g["walking_steps"]
     standing = g["standing_steps"]
@@ -190,7 +191,7 @@ def gait_columns(gait, dt):
 
 
 class Trainer:
-    def __init__(self, config, checkpoint, resume_from):
+    def __init__(self, config: Config, checkpoint: str | Path, resume_from: Path | None) -> None:
         self.config = config
         self.checkpoint = Path(checkpoint)
         self.env = Env(config, training=True)
@@ -219,23 +220,23 @@ class Trainer:
         self.window = SnapshotWindow()
         self.training_ids = torch.nonzero(~env.evaluator).flatten()
         self.evaluation_ids = torch.nonzero(env.evaluator).flatten()
-        self.latest = None
-        self.saved_update = None
+        self.latest: tuple[LearnStats, EpisodeStats] | None = None
+        self.saved_update: int | None = None
         self.last_save = -float("inf")
 
     @property
-    def update_count(self):
+    def update_count(self) -> int:
         return self.policy.update_count
 
-    def elapsed(self):
+    def elapsed(self) -> float:
         return self.resumed_seconds + time.time() - self.started
 
-    def collect(self, obs):
+    def collect(self, obs: torch.Tensor) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         env = self.env
         c = self.config
         train = self.training_ids
         evaluate = self.evaluation_ids
-        chunks = {k: [] for k in ("states", "actions", "rewards", "next_states", "terminals")}
+        chunks: dict[str, list[torch.Tensor]] = {k: [] for k in ("states", "actions", "rewards", "next_states", "terminals")}
         collected = 0
         while collected < c.rollout_steps:
             actions = torch.zeros(env.num_envs, env.action_size, device=self.device)
@@ -254,7 +255,7 @@ class Trainer:
         rollout = {k: torch.cat(v) for k, v in chunks.items()}
         return rollout, obs
 
-    def run(self):
+    def run(self) -> None:
         c = self.config
         env = self.env
         obs = env.reset()
@@ -282,7 +283,7 @@ class Trainer:
                   else f"max_updates={c.max_updates}")
         print(f"Reached {reason} at update {self.update_count} after {self.elapsed():.0f} s, stopping training", flush=True)
 
-    def save_checkpoint(self):
+    def save_checkpoint(self) -> None:
         if self.latest is None or self.saved_update == self.update_count:
             return
         stats, episodes = self.latest
@@ -292,13 +293,13 @@ class Trainer:
         self.saved_update = self.update_count
         self.last_save = time.time()
 
-    def append_metrics(self, path, stats, episodes, eval_episodes):
+    def append_metrics(self, path: Path, stats: LearnStats, episodes: EpisodeStats, eval_episodes: EpisodeStats) -> None:
         c = self.config
         env = self.env
         fresh = not path.exists()
         has = episodes.count > 0
 
-        def field(key):
+        def field(key: str) -> str:
             return repr(float(getattr(episodes, key))) if has else ""
 
         train = env.metrics["train"]
@@ -312,7 +313,7 @@ class Trainer:
                field("seconds_mean"), repr(float(c.max_episode_seconds))]
         row += [ratio(train.terms[t], steps) for t in TERMS]
         row += gait_columns(train.gait, env.dt)
-        histogram = episodes.histogram or []
+        histogram = episodes.histogram
         row += [repr(v) if has and histogram else "" for v in (histogram or [0.0] * HISTOGRAM_BINS)]
         eval_has = eval_episodes.count > 0
         row += [str(eval_episodes.count)]
@@ -332,7 +333,7 @@ class Trainer:
             print(f"{int(env.negative_steps)} of {int(steps)} steps had a negative reward this update, worst "
                   f"{float(env.worst_reward):.3f}.", flush=True)
 
-    def log(self, stats, episodes, eval_episodes):
+    def log(self, stats: LearnStats, episodes: EpisodeStats, eval_episodes: EpisodeStats) -> None:
         env = self.env
         train = env.metrics["train"]
         reward_now = float(train.reward) / max(1.0, float(train.steps))
@@ -350,7 +351,7 @@ class Trainer:
         parts.append(f"push={env.push_scale:.2f}")
         print(" ".join(parts), flush=True)
 
-    def maybe_snapshot(self, stats, episodes):
+    def maybe_snapshot(self, stats: LearnStats, episodes: EpisodeStats) -> None:
         interval = int(self.config.checkpoint_snapshot_interval)
         if interval <= 0:
             return
@@ -389,14 +390,14 @@ class Trainer:
         copy_checkpoint(self.checkpoint, target, saved)
         print(f"update {self.update_count}: wrote {target} ({improved} improved)", flush=True)
 
-    def maybe_best(self, episodes):
+    def maybe_best(self, episodes: EpisodeStats) -> None:
         if episodes.count <= 0:
             return
         if episodes.return_mean > self.best_return:
             self.best_return = episodes.return_mean
             self.write_best(".best_return", episodes, "highest mean return of any single update in this run")
 
-    def write_best(self, suffix, episodes, reason):
+    def write_best(self, suffix: str, episodes: EpisodeStats, reason: str) -> None:
         target = Path(f"{self.checkpoint}{suffix}")
         saved = {"update": self.update_count, "reason": reason, "return_mean": episodes.return_mean,
                  "episode_seconds_mean": episodes.seconds_mean, "episodes": episodes.count}
@@ -407,13 +408,13 @@ class Trainer:
             f"episode_seconds_mean={episodes.seconds_mean}\nepisodes={episodes.count}\n")
 
 
-def copy_atomically(source, target):
+def copy_atomically(source: str | Path, target: str | Path) -> None:
     temporary = f"{target}.tmp"
     shutil.copyfile(source, temporary)
     os.replace(temporary, target)
 
 
-def copy_checkpoint(source, target, saved):
+def copy_checkpoint(source: Path, target: Path, saved: dict[str, Any]) -> None:
     copy_atomically(source, target)
     for suffix in (".optim", ".metadata.json", ".config.json"):
         origin = Path(f"{source}{suffix}")
@@ -425,14 +426,14 @@ def copy_checkpoint(source, target, saved):
     metadata.write_text(json.dumps(data, indent=2) + "\n")
 
 
-def write_status(checkpoint, update, episodes, stats, env):
+def write_status(checkpoint: Path, update: int, episodes: EpisodeStats, stats: LearnStats, env: Env) -> None:
     Path(f"{checkpoint}.status").write_text(
         f"update={update}\nepisodes={episodes.count}\npolicy_loss={stats.policy_loss}\n"
         f"value_loss={stats.value_loss}\nentropy={stats.entropy}\n"
         f"explained_variance={stats.explained_variance}\npush_scale={env.push_scale}\n")
 
 
-def copy_metrics_history(resume_from, checkpoint, update):
+def copy_metrics_history(resume_from: Path, checkpoint: Path, update: int) -> None:
     target = Path(f"{checkpoint}.metrics.csv")
     for source in (Path(f"{resume_from}.metrics.csv"), Path(f"{checkpoint_family(resume_from)}.metrics.csv")):
         if not source.exists():
@@ -456,7 +457,7 @@ def copy_metrics_history(resume_from, checkpoint, update):
         return
 
 
-def env_summary(env):
+def env_summary(env: Env) -> str:
     c = env.config
     r = env.robot
     return (f"WarpCub: {env.num_envs} iCubs on {env.device} ({int(env.evaluator.sum())} evaluators), "
@@ -465,7 +466,7 @@ def env_summary(env):
             f"reference pose root height {r.reference_pose_root_height:.4f} m")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Train the iCub walking policy on the GPU with MuJoCo Warp.")
     parser.add_argument("--config", metavar="FILE.json",
                         help="settings file, e.g. in config/user/; missing settings keep their default "

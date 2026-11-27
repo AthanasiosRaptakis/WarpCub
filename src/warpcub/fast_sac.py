@@ -21,16 +21,19 @@ Where this differs from the paper:
 import math
 import os
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import nn
+
+from warpcub.config import Config
 
 MIN_LOG_STD = -5.0
 OBSERVATION_CLIP = 10.0
 ACTIVATIONS = {"silu": nn.SiLU, "tanh": nn.Tanh}
 
 
-def trunk(input_size, hidden, activation):
+def trunk(input_size: int, hidden: list[int], activation: str) -> nn.Sequential:
     layers = []
     width = input_size
     for size in hidden:
@@ -40,35 +43,36 @@ def trunk(input_size, hidden, activation):
 
 
 class Actor(nn.Module):
-    def __init__(self, state_size, action_size, hidden, activation):
+    def __init__(self, state_size: int, action_size: int, hidden: list[int], activation: str) -> None:
         super().__init__()
         self.trunk = trunk(state_size, hidden, activation)
         self.mean = nn.Linear(hidden[-1], action_size)
         self.log_std = nn.Linear(hidden[-1], action_size)
 
-    def forward(self, state):
-        features = self.trunk(state)
+    def forward(self, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        features: torch.Tensor = self.trunk(state)
         return self.mean(features), torch.tanh(self.log_std(features))
 
 
 class Critic(nn.Module):
-    def __init__(self, input_size, atoms, hidden, activation):
+    def __init__(self, input_size: int, atoms: int, hidden: list[int], activation: str) -> None:
         super().__init__()
         self.trunk = trunk(input_size, hidden, activation)
         self.head = nn.Linear(hidden[-1], atoms)
 
-    def forward(self, state, action):
-        return self.head(self.trunk(torch.cat((state, action), -1)))
+    def forward(self, state: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        logits: torch.Tensor = self.head(self.trunk(torch.cat((state, action), -1)))
+        return logits
 
 
 class RunningNormalizer:
-    def __init__(self, size, device):
+    def __init__(self, size: int, device: torch.device | str) -> None:
         self.mean = torch.zeros(size, dtype=torch.float64, device=device)
         self.var = torch.ones(size, dtype=torch.float64, device=device)
-        self.count = 1e-4
+        self.count: float = 1e-4
         self.refresh()
 
-    def update(self, batch):
+    def update(self, batch: torch.Tensor) -> None:
         batch = batch.double()
         count = batch.shape[0]
         batch_mean = batch.mean(0)
@@ -82,24 +86,25 @@ class RunningNormalizer:
         self.count = total
         self.refresh()
 
-    def refresh(self):
+    def refresh(self) -> None:
         self.mean32 = self.mean.float()
         self.scale32 = (1.0 / torch.sqrt(self.var + 1e-8)).float()
 
-    def normalize(self, batch):
+    def normalize(self, batch: torch.Tensor) -> torch.Tensor:
         return ((batch.float() - self.mean32) * self.scale32).clamp(-OBSERVATION_CLIP, OBSERVATION_CLIP)
 
-    def state_dict(self):
+    def state_dict(self) -> dict[str, Any]:
         return {"mean": self.mean, "var": self.var, "count": self.count}
 
-    def load_state_dict(self, stored):
+    def load_state_dict(self, stored: dict[str, Any]) -> None:
         self.mean = stored["mean"].to(self.mean.device)
         self.var = stored["var"].to(self.var.device)
         self.count = float(stored["count"])
         self.refresh()
 
 
-def colored_noise(count, action_size, length, color, device, generator=None, chunk=512):
+def colored_noise(count: int, action_size: int, length: int, color: float, device: torch.device | str,
+                  generator: torch.Generator | None = None, chunk: int = 512) -> torch.Tensor:
     bins = length // 2 + 1
     frequency = torch.arange(bins, dtype=torch.float32, device=device) / length
     frequency[0] = frequency[1] if bins > 1 else 1.0
@@ -116,7 +121,8 @@ def colored_noise(count, action_size, length, color, device, generator=None, chu
 
 
 class NoiseStreams:
-    def __init__(self, count, action_size, length, color, device, generator):
+    def __init__(self, count: int, action_size: int, length: int, color: float, device: torch.device | str,
+                 generator: torch.Generator | None) -> None:
         self.count = count
         self.action_size = action_size
         self.length = max(2, int(length))
@@ -126,7 +132,7 @@ class NoiseStreams:
         self.sequences = colored_noise(count, action_size, self.length, color, device, generator)
         self.cursor = torch.zeros(count, dtype=torch.long, device=device)
 
-    def next(self, ids):
+    def next(self, ids: torch.Tensor) -> torch.Tensor:
         exhausted = ids[self.cursor[ids] >= self.length]
         if exhausted.numel() > 0:
             self.sequences[exhausted] = colored_noise(
@@ -149,14 +155,15 @@ class LearnStats:
     explained_variance: float = 0.0
 
 
-def save_atomically(data, path):
+def save_atomically(data: dict[str, Any], path: str) -> None:
     temporary = f"{path}.tmp"
     torch.save(data, temporary)
     os.replace(temporary, path)
 
 
 class FastSac:
-    def __init__(self, state_size, action_size, config, device, num_envs, mirror=None, generator=None):
+    def __init__(self, state_size: int, action_size: int, config: Config, device: torch.device | str, num_envs: int,
+                 mirror: tuple[torch.Tensor, torch.Tensor] | None = None, generator: torch.Generator | None = None) -> None:
         self.state_size = state_size
         self.action_size = action_size
         self.device = device
@@ -177,14 +184,14 @@ class FastSac:
         self.learning_rate = float(config.sac_learning_rate)
         self.noise_color = float(config.noise_color)
         self.actor = Actor(state_size, action_size, self.actor_hidden, self.activation).to(device)
-        def make_critic():
+        def make_critic() -> Critic:
             return Critic(state_size + action_size, self.atoms, self.critic_hidden, self.activation).to(device)
 
         self.critic1, self.critic2, self.target1, self.target2 = make_critic(), make_critic(), make_critic(), make_critic()
         self.target1.load_state_dict(self.critic1.state_dict())
         self.target2.load_state_dict(self.critic2.state_dict())
-        self.critic_parameters = list(self.critic1.parameters()) + list(self.critic2.parameters())
-        self.target_parameters = list(self.target1.parameters()) + list(self.target2.parameters())
+        self.critic_parameters: list[torch.Tensor] = [*self.critic1.parameters(), *self.critic2.parameters()]
+        self.target_parameters: list[torch.Tensor] = [*self.target1.parameters(), *self.target2.parameters()]
         for parameter in self.target_parameters:
             parameter.requires_grad_(False)
         self.log_alpha = torch.full((1,), math.log(float(config.sac_initial_temperature)), device=device, requires_grad=True)
@@ -202,12 +209,12 @@ class FastSac:
         self.critic_step_fn = torch.compile(self.critic_step) if config.sac_compile else self.critic_step
         self.actor_step_fn = torch.compile(self.actor_step) if config.sac_compile else self.actor_step
         self.normalizer = RunningNormalizer(state_size, device)
-        self.mirror_state = None
-        self.mirror_action = None
+        self.mirror_state: torch.Tensor | None = None
+        self.mirror_action: torch.Tensor | None = None
         if mirror is not None:
             self.mirror_state = mirror[0].to(device)
             self.mirror_action = mirror[1].to(device)
-        self.buffer = None
+        self.buffer: dict[str, torch.Tensor] | None = None
         self.cursor = 0
         self.filled = 0
         self.update_count = 0
@@ -215,12 +222,12 @@ class FastSac:
         self.noise = NoiseStreams(num_envs, action_size, config.noise_sequence_length, self.noise_color, device, generator) \
             if self.noise_color > 0 else None
 
-    def mean_and_log_std(self, states):
+    def mean_and_log_std(self, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         mean, raw = self.actor(states)
         max_log_std = math.log(self.max_std)
         return mean, MIN_LOG_STD + 0.5 * (max_log_std - MIN_LOG_STD) * (raw + 1.0)
 
-    def sample(self, states, ids=None):
+    def sample(self, states: torch.Tensor, ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         mean, log_std = self.mean_and_log_std(states)
         mean, log_std = mean.float(), log_std.float()
         if ids is not None and self.noise is not None:
@@ -233,17 +240,17 @@ class FastSac:
         return torch.tanh(pre), log_prob
 
     @torch.no_grad()
-    def explore(self, states, ids):
+    def explore(self, states: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
         return self.sample(self.normalizer.normalize(states), ids)[0]
 
     @torch.no_grad()
-    def act_deterministic(self, states):
+    def act_deterministic(self, states: torch.Tensor) -> torch.Tensor:
         return torch.tanh(self.mean_and_log_std(self.normalizer.normalize(states))[0])
 
-    def expected_value(self, logits):
+    def expected_value(self, logits: torch.Tensor) -> torch.Tensor:
         return (torch.softmax(logits, -1) * self.support).sum(-1)
 
-    def project(self, target_support, probabilities):
+    def project(self, target_support: torch.Tensor, probabilities: torch.Tensor) -> torch.Tensor:
         delta = (self.value_max - self.value_min) / (self.atoms - 1)
         position = ((target_support.clamp(self.value_min, self.value_max) - self.value_min) / delta).clamp(0.0, self.atoms - 1)
         lower = position.floor()
@@ -255,10 +262,10 @@ class FastSac:
         projected.scatter_add_(-1, upper.long(), probabilities * upper_weight)
         return projected
 
-    def store(self, states, actions, rewards, next_states, terminals):
+    def store(self, states: torch.Tensor, actions: torch.Tensor, rewards: torch.Tensor, next_states: torch.Tensor, terminals: torch.Tensor) -> None:
         if states.shape[0] == 0:
             return
-        if self.mirror_state is not None:
+        if self.mirror_state is not None and self.mirror_action is not None:
             states = torch.cat((states, (states.double() @ self.mirror_state).to(states.dtype)))
             next_states = torch.cat((next_states, (next_states.double() @ self.mirror_state).to(next_states.dtype)))
             actions = torch.cat((actions, (actions.double() @ self.mirror_action).to(actions.dtype)))
@@ -266,13 +273,12 @@ class FastSac:
             terminals = torch.cat((terminals, terminals))
         self.normalizer.update(states)
         if self.buffer is None:
-            f32 = dict(device=self.device, dtype=torch.float32)
             self.buffer = {
-                "states": torch.zeros(self.buffer_size, self.state_size, **f32),
-                "next_states": torch.zeros(self.buffer_size, self.state_size, **f32),
-                "actions": torch.zeros(self.buffer_size, self.action_size, **f32),
-                "rewards": torch.zeros(self.buffer_size, **f32),
-                "terminals": torch.zeros(self.buffer_size, **f32),
+                "states": torch.zeros(self.buffer_size, self.state_size, device=self.device, dtype=torch.float32),
+                "next_states": torch.zeros(self.buffer_size, self.state_size, device=self.device, dtype=torch.float32),
+                "actions": torch.zeros(self.buffer_size, self.action_size, device=self.device, dtype=torch.float32),
+                "rewards": torch.zeros(self.buffer_size, device=self.device, dtype=torch.float32),
+                "terminals": torch.zeros(self.buffer_size, device=self.device, dtype=torch.float32),
             }
         rows = {"states": states, "next_states": next_states, "actions": actions, "rewards": rewards, "terminals": terminals}
         count = states.shape[0]
@@ -285,10 +291,10 @@ class FastSac:
             written += chunk
         self.filled = min(self.buffer_size, self.filled + count)
 
-    def autocast(self):
+    def autocast(self) -> torch.autocast:
         return torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.amp)
 
-    def target_distribution(self, rewards, next_states, terminals):
+    def target_distribution(self, rewards: torch.Tensor, next_states: torch.Tensor, terminals: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
             with self.autocast():
                 next_actions, next_log_probs = self.sample(next_states)
@@ -300,7 +306,7 @@ class FastSac:
                 (self.support.unsqueeze(0) - alpha * next_log_probs.float().unsqueeze(-1))
             return self.project(target_support, probabilities)
 
-    def critic_step(self, states, actions, rewards, next_states, terminals):
+    def critic_step(self, states: torch.Tensor, actions: torch.Tensor, rewards: torch.Tensor, next_states: torch.Tensor, terminals: torch.Tensor) -> torch.Tensor:
         target = self.target_distribution(rewards, next_states, terminals)
         with self.autocast():
             logits1 = self.critic1(states, actions)
@@ -312,11 +318,12 @@ class FastSac:
         self.critic_optimizer.step()
         return loss.detach()
 
-    def frozen(self, critic, states, actions):
+    def frozen(self, critic: Critic, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
         parameters = {name: p.detach() for name, p in critic.named_parameters()}
-        return torch.func.functional_call(critic, parameters, (states, actions))
+        logits: torch.Tensor = torch.func.functional_call(critic, parameters, (states, actions))
+        return logits
 
-    def actor_step(self, states):
+    def actor_step(self, states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         with self.autocast():
             new_actions, log_probs = self.sample(states)
             logits1 = self.frozen(self.critic1, states, new_actions)
@@ -333,16 +340,18 @@ class FastSac:
         self.alpha_optimizer.step()
         return actor_loss.detach(), log_probs.detach().mean()
 
-    def soft_update(self):
+    def soft_update(self) -> None:
         with torch.no_grad():
             torch._foreach_lerp_(self.target_parameters, self.critic_parameters, self.tau)
 
-    def batch(self, indices):
-        return (self.normalizer.normalize(self.buffer["states"][indices]), self.buffer["actions"][indices],
-                self.buffer["rewards"][indices], self.normalizer.normalize(self.buffer["next_states"][indices]),
-                self.buffer["terminals"][indices])
+    def batch(self, indices: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        buffer = self.buffer
+        assert buffer is not None, "batch() before the first store()"
+        return (self.normalizer.normalize(buffer["states"][indices]), buffer["actions"][indices],
+                buffer["rewards"][indices], self.normalizer.normalize(buffer["next_states"][indices]),
+                buffer["terminals"][indices])
 
-    def learn(self, rollout):
+    def learn(self, rollout: dict[str, torch.Tensor]) -> LearnStats:
         self.store(rollout["states"], rollout["actions"], rollout["rewards"], rollout["next_states"], rollout["terminals"])
         self.update_count += 1
         if self.filled < self.batch_size or self.gradient_steps <= 0:
@@ -375,11 +384,11 @@ class FastSac:
             policy_loss=float(actor_sum) / max(1, actor_steps), value_loss=float(critic_sum) / self.gradient_steps,
             entropy=float(entropy_sum) / max(1, actor_steps), explained_variance=float(explained))
 
-    def architecture(self):
+    def architecture(self) -> dict[str, Any]:
         return {"atoms": self.atoms, "actor_hidden": self.actor_hidden, "critic_hidden": self.critic_hidden,
                 "activation": self.activation, "value_min": self.value_min, "value_max": self.value_max}
 
-    def save(self, path, extra):
+    def save(self, path: str, extra: dict[str, Any]) -> None:
         save_atomically({
             "algorithm": "fast_sac", "architecture": self.architecture(),
             "state_size": self.state_size, "action_size": self.action_size,
@@ -393,7 +402,7 @@ class FastSac:
             "alpha": self.alpha_optimizer.state_dict(),
         }, f"{path}.optim")
 
-    def load(self, path, optimizers=True):
+    def load(self, path: str, optimizers: bool = True) -> dict[str, Any]:
         stored = torch.load(path, map_location=self.device, weights_only=False)
         if stored.get("algorithm") != "fast_sac":
             raise RuntimeError(f"{path} is not a FastSAC checkpoint")
@@ -419,4 +428,5 @@ class FastSac:
                 self.alpha_optimizer.load_state_dict(optim["alpha"])
             except FileNotFoundError:
                 pass
-        return stored.get("extra", {})
+        extra: dict[str, Any] = stored.get("extra", {})
+        return extra

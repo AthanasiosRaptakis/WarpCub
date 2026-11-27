@@ -1,9 +1,13 @@
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import mujoco
 import numpy as np
+import numpy.typing as npt
 import torch
+
+from warpcub.config import Config
 
 MODELS = Path(__file__).resolve().parent / "models" / "iCub"
 REFERENCE_POSE = "reference_pose"  # the reference pose's name in the XML
@@ -40,7 +44,7 @@ TORQUE_GROUPS = {
 }
 
 
-def compute_forward_kinematics(model, data, qpos):
+def compute_forward_kinematics(model: mujoco.MjModel, data: mujoco.MjData, qpos: npt.ArrayLike) -> mujoco.MjData:
     """Compute forward kinematics for a given pose."""
     data.qpos[:] = qpos
     # Set the root link upright and at the origin
@@ -49,7 +53,7 @@ def compute_forward_kinematics(model, data, qpos):
     return data
 
 
-def load_sensor_direction_from_xml(model, sensor_name):
+def load_sensor_direction_from_xml(model: mujoco.MjModel, sensor_name: str) -> str:
     """Direction a force-torque sensor measures (parent_to_child or child_to_parent)."""
     index = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_TEXT, f"ft_{sensor_name}")
     start = model.text_adr[index]
@@ -57,7 +61,7 @@ def load_sensor_direction_from_xml(model, sensor_name):
     return dict(item.split("=", 1) for item in text.split(";"))["direction"]
 
 
-def add_velocity_sensors(spec):
+def add_velocity_sensors(spec: mujoco.MjSpec) -> None:
     for body in (ROOT_LINK, POSTURE_LINK, *FOOT_LINKS):
         spec.add_sensor(name=f"{body}_linear_velocity", type=mujoco.mjtSensor.mjSENS_FRAMELINVEL,
                         objtype=mujoco.mjtObj.mjOBJ_XBODY, objname=body)
@@ -68,19 +72,19 @@ def add_velocity_sensors(spec):
                     objtype=mujoco.mjtObj.mjOBJ_BODY, objname=ROOT_LINK)
 
 
-def get_sensor_indices(model, sensor_name):
+def get_sensor_indices(model: mujoco.MjModel, sensor_name: str) -> npt.NDArray[np.int64]:
     sensor = model.sensor(sensor_name)
-    return model.sensor_adr[sensor.id] + np.arange(model.sensor_dim[sensor.id])
+    return np.asarray(model.sensor_adr[sensor.id] + np.arange(model.sensor_dim[sensor.id]))
 
 
-def get_robot_joint_names(model):
+def get_robot_joint_names(model: mujoco.MjModel) -> list[str]:
     return [model.joint(j).name for j in range(model.njnt) if model.jnt_type[j] == mujoco.mjtJoint.mjJNT_HINGE]
 
 
 @dataclass
 class LegJoint:
     name: str
-    axis: np.ndarray
+    axis: npt.NDArray[np.float64]
     lower: float
     upper: float
 
@@ -89,13 +93,13 @@ class LegJoint:
 class MirrorSymmetry:
     partners: list[int]
     signs: list[float]
-    force_matrices: dict[str, np.ndarray]
+    force_matrices: dict[str, npt.NDArray[np.float64]]
 
 
 @dataclass
 class Robot:
     model: mujoco.MjModel
-    joint_names: list
+    joint_names: list[str]
     # Where each joint's angle sits in qpos and its speed in qvel
     q_indices: torch.Tensor
     q_dot_indices: torch.Tensor
@@ -113,7 +117,7 @@ class Robot:
     posture_body_id: int
     head_body_id: int
     foot_pad_body_ids: torch.Tensor
-    foot_pad_names: list
+    foot_pad_names: list[str]
     foot_pad_sensor_site_ids: torch.Tensor
     # Where each force-torque sensor's 3 force numbers and 3 torque numbers sit in MuJoCo's sensordata array
     force_sensor_indices: torch.Tensor
@@ -129,27 +133,30 @@ class Robot:
     mirror_symmetry: MirrorSymmetry | None = None
 
 
-def get_joint_inertias(model, data, joint_ids):
+def get_joint_inertias(model: mujoco.MjModel, data: mujoco.MjData, joint_ids: list[int]) -> npt.NDArray[np.float64]:
     mujoco.mj_forward(model, data)
     mass_matrix = np.zeros((model.nv, model.nv))
     mujoco.mj_fullM(model, data, mass_matrix)
     dofs = model.jnt_dofadr[joint_ids]
-    return mass_matrix.diagonal()[dofs] - model.dof_armature[dofs]
+    inertias: npt.NDArray[np.float64] = mass_matrix.diagonal()[dofs] - model.dof_armature[dofs]
+    return inertias
 
 
-def calculate_symmetrical_data(model, data, joint_names, sensors):
-    def partner(name):
+def calculate_symmetrical_data(model: mujoco.MjModel, data: mujoco.MjData, joint_names: list[str],
+                               sensors: list[str]) -> MirrorSymmetry:
+    def partner(name: str) -> str:
         swapped = {"l_": "r_", "r_": "l_"}.get(name[:2])
         return swapped + name[2:] if swapped else name
 
-    partners, signs = [], []
+    partners: list[int] = []
+    signs: list[float] = []
     for name in joint_names:
         x, y, z = data.xaxis[model.joint(name).id]
         alignment = np.array([-x, y, -z]) @ data.xaxis[model.joint(partner(name)).id]
         partners.append(joint_names.index(partner(name)))
         signs.append(float(np.sign(alignment)))
     reflect = np.diag([1.0, -1.0, 1.0])
-    matrices = {}
+    matrices: dict[str, npt.NDArray[np.float64]] = {}
     for name in sensors:
         here = data.site_xmat[model.site(name).id].reshape(3, 3)
         there = data.site_xmat[model.site(partner(name)).id].reshape(3, 3)
@@ -157,7 +164,7 @@ def calculate_symmetrical_data(model, data, joint_names, sensors):
     return MirrorSymmetry(partners, signs, matrices)
 
 
-def initialize(config):
+def initialize(config: Config) -> Robot:
     spec = mujoco.MjSpec.from_file(str(MODELS / "icub_training.xml"))
     add_velocity_sensors(spec)
     model = spec.compile()
@@ -190,38 +197,42 @@ def initialize(config):
     force_torque_sensor_signs = [
         -1.0 if load_sensor_direction_from_xml(model, name) == "child_to_parent" else 1.0 for name in FORCE_TORQUE_SENSORS]
     gravity = float(np.linalg.norm(model.opt.gravity))
-    device = config.device
-    f32 = dict(device=device, dtype=torch.float32)
-    index = dict(device=device, dtype=torch.long)
+
+    def as_float32(values: Any) -> torch.Tensor:
+        return torch.tensor(values, device=config.device, dtype=torch.float32)
+
+    def as_index(values: Any) -> torch.Tensor:
+        return torch.tensor(values, device=config.device, dtype=torch.long)
+
     robot = Robot(
         model=model, joint_names=names,
-        q_indices=torch.tensor(model.jnt_qposadr[joint_ids], **index),
-        q_dot_indices=torch.tensor(model.jnt_dofadr[joint_ids], **index),
-        joint_torque_limits=torch.tensor(torque_limits, **f32),
-        joint_ranges=torch.tensor(joint_ranges, **f32),
-        joint_speed_limits=torch.tensor(estimated_speed_limits, **f32),
-        reference_positions=torch.tensor(reference_pose[model.jnt_qposadr[joint_ids]], **f32),
+        q_indices=as_index(model.jnt_qposadr[joint_ids]),
+        q_dot_indices=as_index(model.jnt_dofadr[joint_ids]),
+        joint_torque_limits=as_float32(torque_limits),
+        joint_ranges=as_float32(joint_ranges),
+        joint_speed_limits=as_float32(estimated_speed_limits),
+        reference_positions=as_float32(reference_pose[model.jnt_qposadr[joint_ids]]),
         reference_pose_root_height=reference_pose_root_height,
         gravity=gravity, body_weight=mujoco.mj_getTotalmass(model) * gravity,
         foot_pad_half_length=foot_pad_half_length, hip_to_foot_pad_distance=hip_to_foot_pad_distance,
         root_body_id=model.body(ROOT_LINK).id,
         posture_body_id=model.body(POSTURE_LINK).id,
         head_body_id=model.body(HEAD_LINK).id,
-        foot_pad_body_ids=torch.tensor(feet, **index),
+        foot_pad_body_ids=as_index(feet),
         foot_pad_names=FOOT_LINKS,
-        foot_pad_sensor_site_ids=torch.tensor([model.site(f"{name}_ft_sensor").id for name in FOOT_LINKS], **index),
-        force_sensor_indices=torch.tensor(
-            np.array([get_sensor_indices(model, f"{name}_force") for name in FORCE_TORQUE_SENSORS]), **index),
-        torque_sensor_indices=torch.tensor(
-            np.array([get_sensor_indices(model, f"{name}_torque") for name in FORCE_TORQUE_SENSORS]), **index),
-        force_torque_sensor_signs=torch.tensor(force_torque_sensor_signs, **f32),
-        root_linear_velocity_indices=torch.tensor(get_sensor_indices(model, f"{ROOT_LINK}_linear_velocity"), **index),
-        root_angular_velocity_indices=torch.tensor(get_sensor_indices(model, f"{ROOT_LINK}_angular_velocity"), **index),
-        posture_linear_velocity_indices=torch.tensor(get_sensor_indices(model, f"{POSTURE_LINK}_linear_velocity"), **index),
-        posture_angular_velocity_indices=torch.tensor(get_sensor_indices(model, f"{POSTURE_LINK}_angular_velocity"), **index),
-        foot_pad_linear_velocity_indices=torch.tensor(
-            np.array([get_sensor_indices(model, f"{name}_linear_velocity") for name in FOOT_LINKS]), **index),
-        com_velocity_indices=torch.tensor(get_sensor_indices(model, "com_velocity"), **index),
+        foot_pad_sensor_site_ids=as_index([model.site(f"{name}_ft_sensor").id for name in FOOT_LINKS]),
+        force_sensor_indices=as_index(
+            np.array([get_sensor_indices(model, f"{name}_force") for name in FORCE_TORQUE_SENSORS])),
+        torque_sensor_indices=as_index(
+            np.array([get_sensor_indices(model, f"{name}_torque") for name in FORCE_TORQUE_SENSORS])),
+        force_torque_sensor_signs=as_float32(force_torque_sensor_signs),
+        root_linear_velocity_indices=as_index(get_sensor_indices(model, f"{ROOT_LINK}_linear_velocity")),
+        root_angular_velocity_indices=as_index(get_sensor_indices(model, f"{ROOT_LINK}_angular_velocity")),
+        posture_linear_velocity_indices=as_index(get_sensor_indices(model, f"{POSTURE_LINK}_linear_velocity")),
+        posture_angular_velocity_indices=as_index(get_sensor_indices(model, f"{POSTURE_LINK}_angular_velocity")),
+        foot_pad_linear_velocity_indices=as_index(
+            np.array([get_sensor_indices(model, f"{name}_linear_velocity") for name in FOOT_LINKS])),
+        com_velocity_indices=as_index(get_sensor_indices(model, "com_velocity")),
         leg_joint_chains=leg_joint_chains)
     if config.mirror_symmetry:
         robot.mirror_symmetry = calculate_symmetrical_data(model, data, names, FORCE_TORQUE_SENSORS)

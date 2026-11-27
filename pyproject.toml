@@ -45,6 +45,7 @@ convention = "google"
 python_version = "3.12"
 strict = true
 files = ["src/warpcub"]
+untyped_calls_exclude = ["warp", "mujoco_warp", "torch.cuda", "torch._tensor"]
 exclude = ['^src/warpcub/test_.*\.py$']
 
 [[tool.mypy.overrides]]

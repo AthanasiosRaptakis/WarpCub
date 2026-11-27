@@ -4,6 +4,8 @@ import warp as wp
 import mujoco_warp as mjw
 
 from warpcub import robot as robot_module
+from warpcub.config import Config
+from warpcub.robot import Robot
 
 
 # Torch views of MuJoCo Warp's GPU arrays: the same memory, not a copy, so writing them changes the simulation
@@ -20,7 +22,7 @@ from warpcub import robot as robot_module
 #   site_xpos       [robots, 6, 3]    every site's position (the force-torque sensor mounts)
 #   site_xmat       [robots, 6, 3, 3] every site's orientation
 class Physics:
-    def __init__(self, robot, config, num_envs, device):
+    def __init__(self, robot: Robot, config: Config, num_envs: int, device: torch.device | str) -> None:
         self.robot = robot
         self.model = robot.model
         self.device = torch.device(device)
@@ -36,18 +38,18 @@ class Physics:
             self.dw = mjw.put_data(
                 self.model, host, nworld=num_envs, nconmax=int(config.nconmax_per_env),
                 njmax=int(config.njmax_per_env))
-        self.qpos = wp.to_torch(self.dw.qpos)
-        self.qvel = wp.to_torch(self.dw.qvel)
-        self.ctrl = wp.to_torch(self.dw.ctrl)
-        self.xpos = wp.to_torch(self.dw.xpos)
-        self.xquat = wp.to_torch(self.dw.xquat)
-        self.subtree_com = wp.to_torch(self.dw.subtree_com)
-        self.sensordata = wp.to_torch(self.dw.sensordata)
-        self.cfrc_ext = wp.to_torch(self.dw.cfrc_ext)
-        self.xfrc_applied = wp.to_torch(self.dw.xfrc_applied)
-        self.qacc_warmstart = wp.to_torch(self.dw.qacc_warmstart)
-        self.site_xpos = wp.to_torch(self.dw.site_xpos)
-        self.site_xmat = wp.to_torch(self.dw.site_xmat)
+        self.qpos: torch.Tensor = wp.to_torch(self.dw.qpos)
+        self.qvel: torch.Tensor = wp.to_torch(self.dw.qvel)
+        self.ctrl: torch.Tensor = wp.to_torch(self.dw.ctrl)
+        self.xpos: torch.Tensor = wp.to_torch(self.dw.xpos)
+        self.xquat: torch.Tensor = wp.to_torch(self.dw.xquat)
+        self.subtree_com: torch.Tensor = wp.to_torch(self.dw.subtree_com)
+        self.sensordata: torch.Tensor = wp.to_torch(self.dw.sensordata)
+        self.cfrc_ext: torch.Tensor = wp.to_torch(self.dw.cfrc_ext)
+        self.xfrc_applied: torch.Tensor = wp.to_torch(self.dw.xfrc_applied)
+        self.qacc_warmstart: torch.Tensor = wp.to_torch(self.dw.qacc_warmstart)
+        self.site_xpos: torch.Tensor = wp.to_torch(self.dw.site_xpos)
+        self.site_xmat: torch.Tensor = wp.to_torch(self.dw.site_xmat)
         # Torch and Warp share one GPU stream, so their GPU work runs in the order the code gives it
         self.torch_stream = torch.cuda.Stream(self.device)
         self.torch_stream.wait_stream(torch.cuda.current_stream(self.device))  # e.g. the robot's tensors, made before
@@ -56,7 +58,7 @@ class Physics:
         # Record the physics step once, so step1() and step2() can replay it
         self.capture()
 
-    def capture(self):
+    def capture(self) -> None:
         with wp.ScopedDevice(self.wp_device), wp.ScopedStream(self.stream):
             mjw.step1(self.mw, self.dw)
             mjw.step2(self.mw, self.dw)
@@ -67,25 +69,25 @@ class Physics:
         self.graph1 = first.graph
         self.graph2 = second.graph
 
-    def step1(self):
+    def step1(self) -> None:
         with wp.ScopedStream(self.stream):
             wp.capture_launch(self.graph1)
 
-    def step2(self):
+    def step2(self) -> None:
         with wp.ScopedStream(self.stream):
             wp.capture_launch(self.graph2)
 
-    def get_joint_positions(self):
+    def get_joint_positions(self) -> torch.Tensor:
         return self.qpos[:, self.robot.q_indices]
 
-    def get_joint_velocities(self):
+    def get_joint_velocities(self) -> torch.Tensor:
         return self.qvel[:, self.robot.q_dot_indices]
 
-    def get_wrenches(self):
+    def get_wrenches(self) -> torch.Tensor:
         signs = self.robot.force_torque_sensor_signs.unsqueeze(1)
         force = self.sensordata[:, self.robot.force_sensor_indices] * signs
         torque = self.sensordata[:, self.robot.torque_sensor_indices] * signs
         return torch.cat((force, torque), dim=-1)
 
-    def get_foot_contact_forces(self):
+    def get_foot_contact_forces(self) -> torch.Tensor:
         return self.cfrc_ext[:, self.robot.foot_pad_body_ids, 5].abs()

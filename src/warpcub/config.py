@@ -121,17 +121,18 @@ class Config:
     nconmax_per_env: int = 48
     njmax_per_env: int = 256
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Check that values have the correct type."""
         for field in fields(self):
             value = getattr(self, field.name)
             if field.type is float and type(value) is int:
                 setattr(self, field.name, float(value))
             elif type(value) is not field.type:
-                raise TypeError(f"{field.name} must be {field.type.__name__}, not {value!r}")
+                expected = field.type.__name__ if isinstance(field.type, type) else field.type
+                raise TypeError(f"{field.name} must be {expected}, not {value!r}")
 
 
-def load_config(path=None):
+def load_config(path: str | Path | None = None) -> Config:
     """Load config from file."""
     if path is None:
         return Config()
@@ -140,6 +141,6 @@ def load_config(path=None):
     return Config(**stored)
 
 
-def save_config(config, path):
+def save_config(config: Config, path: str | Path) -> None:
     """Save the config to json file."""
     Path(path).write_text(json.dumps(asdict(config), indent=2) + "\n")
