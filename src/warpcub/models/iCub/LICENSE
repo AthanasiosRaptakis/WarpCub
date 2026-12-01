@@ -1,0 +1,13 @@
+iCub model
+
+The files in this directory (icub.xml, icub_training.xml and meshes/) are derived from the iCub models of
+robotology/icub-models (Istituto Italiano di Tecnologia), https://github.com/robotology/icub-models, which are
+licensed under the Creative Commons Attribution-ShareAlike 4.0 International License (CC BY-SA 4.0).
+
+Changes made for WarpCub: the model was converted to MuJoCo (MJCF), the meshes were converted to binary STL and
+the reference pose was added as the keyframe "reference_pose".
+
+These derived files are licensed under CC BY-SA 4.0 as well:
+https://creativecommons.org/licenses/by-sa/4.0/
+
+They are not covered by the MIT License of the rest of WarpCub.
