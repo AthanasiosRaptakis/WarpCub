@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "warpcub"
 version = "0.1.0"
 description = "iCub walking policies trained on the GPU with MuJoCo Warp and PyTorch, ported from ROS_example"
 requires-python = ">=3.12"
+license = "MIT AND CC-BY-SA-4.0"
+license-files = ["LICENSE", "src/warpcub/models/iCub/LICENSE"]
 dependencies = [
     "torch>=2.11",
     "mujoco>=4.0.1",

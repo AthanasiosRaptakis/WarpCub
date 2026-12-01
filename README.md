@@ -68,7 +68,7 @@ $$
 Then the policy learns to turn so that the error becomes zero,
 $$
 e_t = (\psi_{target,t} - \psi_t) \in [-\pi, \pi), \qquad
-\dot\psi_{ref,t} = \operatorname{clip}\big( \dot\psi_{rate} + K e_t, \, -0.3, \, 0.3 \big)
+\dot\psi_{ref,t} = \mathrm{clip}\big( \dot\psi_{rate} + K e_t, \, -0.3, \, 0.3 \big)
 $$
 
 with gain $K$ = 0.5 where $\psi_{target}$ denotes the target heading and $\dot\psi_{ref,t}$ is the "joystick - style" controll used as input to the actor network.
@@ -154,7 +154,7 @@ The reward function consists of the following reward and penalty terms:
    $s_f = 1$ if the contact state of foot $f$ agrees with the timetable ($f \in \tilde C \iff f \in D$) and
    $s_f = -3$ otherwise.
 8. **Swing height reward** [[6]][def], [[7]][def]:
-   $r_8 = 30 \operatorname{clip}((z_{swing} - z_{stance})/0.06, \, 0, \, 1)$, where $z_{swing}$ and $z_{stance}$
+   $r_8 = 30 \mathrm{clip}((z_{swing} - z_{stance})/0.06, \, 0, \, 1)$, where $z_{swing}$ and $z_{stance}$
    denote the heights of the lowest pads of the swing foot and the stance foot. The term is evaluated during the
    single-support phases of the timetable while the swing foot (the foot not in $D$) is airborne and the chest
    inclination satisfies $\sqrt{\phi^2 + \theta^2} \le 0.17$ rad. Once the swing foot has lifted off and touched down
@@ -357,7 +357,7 @@ values (C51 [[15]][def]):
 
 $$
 \zeta_i = \zeta_{\min} + i \, \frac{\zeta_{\max} - \zeta_{\min}}{100}, \quad i = 0, \dots, 100, \qquad
-P_\ell(\zeta_i \mid o, a) = \operatorname{softmax}_i \big( \text{logits}_\ell(\tilde o, a) \big)
+P_\ell(\zeta_i \mid o, a) = \mathrm{softmax}_i \big( \text{logits}_\ell(\tilde o, a) \big)
 $$
 
 $$
@@ -543,6 +543,13 @@ warpcub-play checkpoints/my_run.pt --record videos/my_run.mp4
 | double-click a body, Ctrl + right drag | pull the body (Ctrl + left drag twists it) |
 
 The other keys are those of the MuJoCo viewer.
+
+## License
+
+WarpCub is released under the [MIT License](LICENSE). The iCub model in `src/warpcub/models/iCub/` is derived from
+[robotology/icub-models](https://github.com/robotology/icub-models) and is licensed under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); see
+[`src/warpcub/models/iCub/LICENSE`](src/warpcub/models/iCub/LICENSE).
 
 ## References
 
