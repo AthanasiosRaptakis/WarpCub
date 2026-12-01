@@ -315,6 +315,8 @@ class Env:
         self.pad_sensor = torch.tensor([sensors.index(f"{n}_ft_sensor") for n in r.foot_pad_names], device=d)
         self.down = torch.tensor([0.0, 0.0, -1.0], device=d, dtype=torch.float32)
         self.force_range = r.body_weight * float(c.force_sensor_range_weights)
+        # Torque range: the force range times the longest lever a ground force can have about the sensor, which is half
+        # the foot-pad length for the foot sensors and the hip-to-foot-pad distance for the leg sensors.
         levers = [r.foot_pad_half_length if "foot" in s else r.hip_to_foot_pad_distance for s in sensors]
         self.torque_range = torch.tensor([self.force_range * lever for lever in levers], device=d,
                                          dtype=torch.float32).view(1, -1, 1)

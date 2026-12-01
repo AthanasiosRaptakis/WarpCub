@@ -311,6 +311,8 @@ def initialize(config: Config) -> Robot:
     compute_forward_kinematics(model, data, reference_pose)
     reference_pose_root_height = float(-data.xpos[feet, 2].min())
     compute_forward_kinematics(model, data, model.qpos0)
+    # Top speed of each joint: the speed its torque limit reaches when it accelerates the joint's zero-pose inertia
+    # through half the joint's range, sqrt(torque * range / inertia).
     estimated_speed_limits = np.sqrt(torque_limits / get_joint_inertias(model, data, joint_ids) * joint_ranges)
     pads = np.isin(model.geom_bodyid, feet) & (model.geom_type == mujoco.mjtGeom.mjGEOM_BOX) & (model.geom_contype > 0)
     foot_pad_half_length = float(model.geom_size[pads, :2].max())
